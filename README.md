@@ -1,200 +1,497 @@
-# tdl-bot · Telegram 私人媒体下载助手
+# tdl-bot · Telegram 私人媒体管理助手
 
-使用 Telegram Bot 接收私聊消息链接，交给已登录的 `tdl` 下载媒体，完成后回复结果。采用 Python 标准库、SQLite 和 systemd 用户服务；无需 Docker、Redis 或第三方 Python 包。
+![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Debian](https://img.shields.io/badge/Debian-13-A81D33?logo=debian&logoColor=white)
+![Telegram](https://img.shields.io/badge/Telegram-Bot-26A5E4?logo=telegram&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-Persistent-003B57?logo=sqlite&logoColor=white)
+![systemd](https://img.shields.io/badge/systemd-User%20Service-555555)
 
-> 从 v1 升级前，先读[Debian 升级与验收指南](docs/user-guide.md#debian-升级与验收)，等下载结束后再停服务并备份数据库。
+基于 Telegram Bot、tdl 和 Python 标准库构建的轻量级私人媒体下载与管理助手。在手机或电脑上发送 Telegram 消息链接，即可远程下载、命名、浏览、搜索和重命名服务器中的媒体文件。
 
-## 功能
+**无需 Docker · 无需 Redis · 无第三方 Python 依赖**
 
-- systemd 用户服务：无需保持 SSH 终端连接；`enable-linger` 后能开机自启。
-- SQLite 持久化队列：消息入队后写入 `~/.local/state/tdl-bot/jobs.sqlite3`；进程重启可重新处理被中断的任务。
-- 保留既有 Token、白名单 User ID、tdl 登录会话，不需重新扫码。
-- 继承旧版 `~/.local/state/tdl-bot/offset`，避免升级后重放之前已消费的消息。
-- 下载路径用配置文件指定；移动硬盘未挂载时停止下载并保留待处理任务，不在系统盘下建立媒体目录。
-- 不直接拼 Shell 命令，链接限制为 Telegram 消息 URL，仅允许已设置的个人 User ID 操作。
-- `/start`、`/help`、`/status`；相同进行中链接去重；下载开始、完成、失败通知。详细命令与字段见下方「使用指南」。
+> v2 核心功能已实现。据[升级记录](docs/upgrade-v2.md)，26 项自动化测试通过，且已完成 Debian 实际环境日常功能及 /archive 验收。永久删除暂未提供。此处的 v2 指功能代际，不代表已经创建正式 Release。
 
-## 使用指南（Telegram 私聊）
+[核心功能](#核心功能) · [使用指南](#使用指南) · [系统架构](#系统架构) · [工作流程](#工作流程) · [快速部署](#快速部署) · [日常维护](#日常维护) · [项目文档](#项目文档)
 
-- 直接发送 Telegram 消息链接，或第一行发送链接、第二行填写新名称。
-- 用 /files 或「我的视频」浏览已有文件；在详情页可重命名，保留真实扩展名。
-- 用 /status 查看队列及待处理归档；冲突不覆盖、不重新下载。
-- 更多命令和验收步骤见[使用指南](docs/user-guide.md)，结构与状态恢复见[架构说明](docs/architecture.md)。
+## 核心功能
 
-### 配置项
+| 模块 | 能力 |
+| --- | --- |
+| 📥 媒体下载 | 链接下载、自定义名称、多文件编号、持久化队列、结果通知 |
+| 📂 媒体管理 | 实时浏览已有视频、分页、搜索、排序、详情及安全重命名 |
+| 📦 文件归档 | 独立任务目录、无覆盖移动、冲突保留、继续归档而不重新下载 |
+| 💾 存储管理 | 挂载检查、磁盘容量及剩余空间、视频数量及占用统计 |
+| 🛡️ 安全可靠 | 白名单、路径检查、文件身份校验、数据库迁移备份、操作恢复 |
+| ⚙️ 常驻服务 | systemd 用户服务、一键安装升级、可配置代理和存储目录 |
 
-服务读取 `~/.config/tdl-bot/settings.env`；所有路径需要写成**绝对路径**，不能用 `~` 或 `$HOME` 代替。修改后执行 `systemctl --user restart tdl-bot` 生效。
+无论视频是由旧版 Bot 下载、新版 Bot 下载，还是手动存入媒体根目录，只要属于支持的视频格式，都可以直接浏览和管理，无须补录数据库。
 
-| 配置名 | 默认值 | 用途 |
-| --- | --- | --- |
-| `TDL_BOT_MEDIA_DIR` | 当前运行用户的 `~/Downloads/telegram` | 下载文件保存路径 |
-| `TDL_BOT_REQUIRED_MOUNT` | 空（不检查） | 要求挂载的磁盘路径；移动硬盘模式下建议设为 `/mnt/media` |
-| `TDL_BOT_API_PROXY` | `http://127.0.0.1:2080` | Telegram Bot API 使用的 HTTP 代理 |
-| `TDL_PROXY` | `socks5://127.0.0.1:2080` | 传给 `tdl` 下载进程的代理 |
-| `TDL_BOT_TDL_BIN` | `/usr/local/bin/tdl` | tdl 可执行文件路径 |
+## 使用指南
 
-Bot Token 与允许使用的用户 ID 分别存放在 `~/.config/tdl-bot/token` 和 `~/.config/tdl-bot/allowed_user_id`，**不要写进仓库或公开配置**。
+🎮 在 Telegram 中与 Bot 私聊。仅允许配置的个人 User ID 操作。
 
-## 部署（在 Debian 上操作）
+### 主菜单与命令
 
-> 📚 **部署原理与命令复盘：** [从 Python 脚本到 systemd 用户服务：tdl-bot 项目复盘](docs/systemd-service-guide.md) —— 结合本项目源码，解释进程、Unit 文件、`install`、`daemon-reload`、`enable --now`、`enable-linger`、日志及目录设计。
+```text
+👋 下载助手在线。发送 Telegram 消息链接即可排队。
 
-要求：Linux / Debian 13、Python 3.9+、已安装并在普通用户下登录成功的 `tdl`，以及可访问 Telegram Bot API 的网络代理。以**同一个普通用户**运行 Bot 与 `tdl login`。事先创建 `~/.config/tdl-bot/token`（完整 Bot Token）和 `~/.config/tdl-bot/allowed_user_id`（你个人的 Telegram User ID，非 Bot ID），并设置 `chmod 600`；**不要提交或公开这两个文件**。
+[ 📂 我的视频 ]   [ 🔍 搜索视频 ]
+[ 📋 下载状态 ]   [ 💾 存储状态 ]
+[          📖 使用帮助          ]
+```
 
-在启动新服务前，先用 `Ctrl+C` 停止旧版正在前台运行的 `bot.py`，并尽量等旧下载任务结束，以免两个程序争夺 Telegram Long Polling 更新。
+| 命令 | 功能 |
+| --- | --- |
+| `/start` | 打开按钮式主菜单 |
+| `/help` | 查看帮助 |
+| `/status` | 查看下载/归档队列、累计完成及失败任务、待处理归档与存储状态 |
+| `/files` | 浏览视频，分页、排序、详情、重命名 |
+| `/search 关键词` | 按文件名搜索；省略关键词则进入输入流程 |
+| `/rename` | 选择已有视频并重命名 |
+| `/storage` | 查看磁盘容量、第一层视频数量及大小 |
+| `/archive 任务编号 新名称` | 继续待处理归档；省略新名称则进入输入流程 |
+| `/cancel` | 取消当前交互，不取消下载任务 |
 
-建议直接将仓库克隆到唯一正式代码目录 `~/apps/tdl-bot`（如已有第一版正在运行，请先停止旧进程并备份旧目录；目录已存在时不必重复克隆）：
+### 1. 下载与命名
+
+只发送 Telegram 消息链接，沿用 tdl 默认文件名：
+
+```text
+https://t.me/example/123
+```
+
+自定义名称：第一行仅放链接，第二行填写名称（推荐不带扩展名）。
+
+```text
+https://t.me/example/123
+篮球训练
+```
+
+示意回复（文件及任务号为示例）：
+
+```text
+📥 已加入下载队列：任务 #26
+⬇️ 开始下载任务 #26
+✅ 下载完成：任务 #26
+• 篮球训练.mp4 · 128.6 MiB
+[ 文件详情：篮球训练.mp4 ]
+[ 我的视频 ]
+```
+
+支持公开频道/群组消息链接、私有消息链接（例如 `https://t.me/c/123456789/123`），以及部分话题消息的数字路径。只提取首个有效链接，不支持任意网址或批量多链接；tdl 登录账号须有权访问并下载相应媒体。
+
+多文件任务按原文件名排序后加序号，例如 `篮球训练_01.mp4`、`篮球训练_02.mp4`。
+
+**命名不会转换格式。** 原文件为 MOV 时，输入 `demo` 得到 `demo.mov`；输入 `demo.mov` 仍得到 `demo.mov`；输入 `demo.mp4` 则得到 `demo.mp4.mov`。下载命名与重命名共用这一规则。
+
+### 2. 浏览、搜索与重命名
+
+发送 `/files`，或在主菜单选择「我的视频」。每页显示 8 项，默认按修改时间倒序，可切换名称、大小排序。支持 MP4、MKV、MOV、AVI、WEBM、M4V、MPG、MPEG、TS、WMV 等后缀；当前只扫描媒体根目录第一层，不跟随符号链接或显示隐藏文件。
+
+```mermaid
+flowchart TD
+    A["📂 我的视频 /files"] --> B["分页列表"]
+    S["🔍 /search 关键词"] --> B
+    B --> C["选择视频"]
+    C --> D["详情：名称 / 大小 / 修改时间 / 路径"]
+    D --> E["✏️ 重命名"]
+    E --> F["输入新名称"]
+    F --> G{"确认修改？"}
+    G -->|确认| H["核对文件身份并安全改名"]
+    G -->|取消| B
+    H --> I["显示当前名称"]
+    D -->|返回| B
+```
+
+也可从下载完成通知中的文件详情入口进入重命名流程。按钮和交互默认 5 分钟有效，过期或服务重启后重新发送 `/files` 或 `/start` 即可。
+
+### 3. 处理重名冲突
+
+如果新下载的目标名称已经存在，Bot 不会覆盖原文件，而是保留尚未归档的下载产物。可通过 `/status` 的「继续归档」按钮，或直接发送：
+
+```text
+/archive 26 篮球训练第二期
+```
+
+Bot 将重新安排归档，而不是重新下载。已经成功归档的文件保持原位；仍有冲突时需换一个可用名称。若源文件丢失、文件身份不符或磁盘不支持无覆盖移动，则需先核对实际存储情况。
+
+## 系统架构
+
+### 🌐 网络与部署拓扑
+
+```mermaid
+flowchart LR
+    U["📱 Telegram 用户"] <-->|消息与按钮| API["Telegram Bot API"]
+    subgraph CLOUD["Telegram 云端"]
+        API
+        TG["Telegram 媒体服务"]
+    end
+    subgraph HOST["Debian 13"]
+        direction TB
+        P["本地代理<br/>如 Throne"]
+        B["tdl-bot<br/>systemd 用户服务"]
+        T["tdl<br/>下载子进程"]
+        DB[("SQLite<br/>系统盘")]
+        FS[("媒体目录<br/>移动硬盘或本地磁盘")]
+        B <-->|HTTP 代理| P
+        T <-->|SOCKS5 代理| P
+        B -->|subprocess| T
+        B <--> DB
+        T -->|下载| FS
+        B <-->|浏览与归档| FS
+    end
+    P <--> API
+    P <--> TG
+```
+
+Bot API 和 tdl 下载分别使用 HTTP、SOCKS5 代理配置。Bot 通过长轮询主动获取消息，不需要暴露额外的公网 Web 服务端口。tdl 使用已有的个人账号登录会话。
+
+### 🏗️ 软件模块架构
+
+```mermaid
+flowchart TD
+    U["Telegram 消息 / 回调"] --> B["bot.py<br/>交互路由与会话"]
+    B --> A["telegram_api.py<br/>API 封装"]
+    B --> D["downloader.py<br/>单 worker"]
+    B --> M["media.py<br/>扫描与文件操作"]
+    B --> DB["database.py<br/>任务与操作记录"]
+    B --> S["storage.py<br/>挂载与容量"]
+    D --> M
+    D --> DB
+    D --> S
+    M --> DB
+    M --> S
+    D --> T["tdl 子进程"]
+    DB --> Q[("SQLite")]
+    M --> F[("文件系统")]
+    S --> F
+    T --> F
+    C["config.py<br/>统一配置"] -.-> B
+```
+
+- SQLite 是下载任务与操作记录的事实来源，文件系统是真实媒体状态的事实来源。
+- 下载模块与媒体管理模块独立，通过共享的存储检查与文件操作接口协作。
+- 业务模块不直接调用 Telegram API，下载事件通过回调交由 Bot 交互层通知用户。
+
+### 🗃️ 数据库关系
+
+```mermaid
+erDiagram
+    jobs ||--o{ job_files : produces
+    jobs o|--o{ file_ops : archives
+    jobs {
+        integer id PK
+        integer update_id UK
+        string url
+        integer chat_id
+        string status
+        string requested_name
+        string finalize_state
+    }
+    job_files {
+        integer id PK
+        integer job_id FK
+        string relative_path
+        integer size_bytes
+        string identity
+        integer created_at
+    }
+    file_ops {
+        integer id PK
+        integer job_id FK
+        string source
+        string target
+        string identity
+        integer size_bytes
+        integer applied
+    }
+    state {
+        string key PK
+        string value
+    }
+```
+
+| 表 | 职责 |
+| --- | --- |
+| jobs | 下载链接、任务状态、时间、命名请求及归档子状态 |
+| job_files | 已完成任务的实际文件路径、大小及身份 |
+| file_ops | 归档/重命名意图和执行进度；独立媒体改名的 job_id 可为空 |
+| state | Telegram offset 等持久化状态 |
+
+入队与 offset 更新在同一事务提交。数据库通过 PRAGMA user_version 管理结构版本，旧版数据库迁移前自动备份，并保留原有任务和 offset。
+
+job_files 不是完整的媒体索引；文件列表直接读取硬盘。详细原理见[架构说明](docs/architecture.md)。
+
+## 工作流程
+
+### 🔄 下载与归档
+
+```mermaid
+flowchart TD
+    A["接收链接及可选名称"] --> B["校验 / 去重 / SQLite 入队"]
+    B --> C{"磁盘就绪且新下载空间充足？"}
+    C -->|否| W["保留队列，等待存储恢复"]
+    W --> C
+    C -->|是| R{"默认命名且历史产物可核对？"}
+    R -->|是| OK["记录复用结果并通知"]
+    R -->|否| D["tdl 下载到独立 attempt 目录"]
+    D --> E{"退出正常且存在可归档产物？"}
+    E -->|否| F["failed：查看日志"]
+    E -->|是| P["同步文件并持久化归档清单"]
+    P --> G["逐项无覆盖移动并记录"]
+    G --> H{"归档及身份核对成功？"}
+    H -->|是| J["done：显示实际路径和大小"]
+    H -->|否| K["blocked：保留剩余临时文件"]
+    K -->|指定可用新名称 /archive| G
+```
+
+下载在媒体盘的 `.staging/任务编号/attempt-*/` 下执行。验证正常退出、非空普通文件及文件身份后记录归档计划。临时文件与目标文件位于同一媒体文件系统，避免重复复制大视频。使用 Linux `renameat2` 的无覆盖语义；不支持时拒绝操作，而不是退回可能覆盖文件的实现。
+
+### 📋 任务状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> downloading: worker 领取任务
+    downloading --> queued: 重启且无归档计划
+    downloading --> done: 已核对的历史产物可复用
+    downloading --> failed: 下载或验证失败
+    downloading --> ready: 持久化归档计划
+    ready --> done: 归档成功
+    ready --> blocked: 冲突或文件操作异常
+    blocked --> ready: 继续归档
+    done --> [*]
+    failed --> [*]
+```
+
+图中的 downloading、ready、blocked 均对应数据库 status=running；后两者是 finalize_state 子状态，并非独立的 status 值。已持久化的 ready 任务重启后继续核对并归档；没有归档计划的中断下载会重新尝试。blocked 任务不会阻塞其他已排队任务，但仍计入 20 个待处理任务上限。
+
+文件系统与 SQLite 并非同一个原子事务。程序持久化源、目标和文件身份，恢复时核对文件是否已移动，再补记数据库结果，而不是盲目重复操作。
+
+## 目录结构
+
+📁 本项目与 [tg-auto](https://github.com/Jankinsu/tg-auto) 采用一致的代码、配置、状态与服务目录规范。
+
+```text
+~/apps/tdl-bot/                       # GitHub 源码
+├── bot.py                           # 入口及交互
+├── config.py                        # 配置
+├── database.py                      # SQLite
+├── downloader.py                    # 下载与归档
+├── media.py                         # 媒体操作
+├── storage.py                       # 存储检查
+├── telegram_api.py                  # Telegram API
+├── scripts/                         # 安装、卸载
+├── tests/                           # 自动化测试
+├── docs/                            # 专题文档
+├── settings.env.example
+├── tdl-bot.service
+└── README.md
+
+~/.config/tdl-bot/                    # 本地配置与凭据
+├── token
+├── allowed_user_id
+└── settings.env
+
+~/.local/state/tdl-bot/               # 本地运行数据
+├── jobs.sqlite3
+├── downloads.log
+└── offset                           # 旧版本可能留存
+
+~/.config/systemd/user/
+└── tdl-bot.service                  # 用户服务
+
+/mnt/media/telegram/                  # 媒体目录示例
+├── .staging/
+│   └── 26/
+│       └── attempt-*/
+├── 篮球训练.mp4
+└── 生活记录.mov
+```
+
+代码由 GitHub 管理；凭据、数据库、tdl 会话与媒体文件留在本机。媒体目录可以通过配置更改。
+
+## 快速部署
+
+🚀 推荐 Debian 13 / Linux、Python 3.9+（语法最低要求，实机验收环境为 Debian 13）、systemd 用户服务以及已安装并登录成功的 [tdl](https://github.com/iyear/tdl)。目标文件系统须支持无覆盖重命名。
+
+### 1. 准备环境
+
+- 使用同一个普通 Linux 用户运行 tdl login 和 tdl-bot，不要以 root 或 sudo bash 安装。
+- 确认 tdl 能访问目标消息，本地 HTTP/SOCKS5 代理正常。
+- 从 Telegram BotFather 获取 Bot Token，并准备个人 Telegram User ID（不是 Bot ID）。
+- 若已有前台旧版 Bot，先等下载结束再停止，避免两个进程同时轮询同一个 Token。
+
+### 2. 一键安装
+
+新机器首次安装：
 
 ```bash
 mkdir -p ~/apps
 git clone https://github.com/Jankinsu/tdl-bot.git ~/apps/tdl-bot
+cd ~/apps/tdl-bot
+bash scripts/install.sh
 ```
 
-从仓库文件安装服务配置（Python 程序直接在 Git 仓库目录运行，无须再复制一份 `bot.py`）：
+已有仓库不必重复克隆；v1 升级请先阅读[升级与验收指南](docs/user-guide.md#debian-升级与验收)。
+
+安装脚本会检查 Python 和 tdl、创建权限为 700 的本地配置和状态目录、按需交互输入凭据、检查 Python 模块语法、安装用户级 unit 并在 unit 内容变化时备份旧文件。现有配置、Token、白名单、SQLite、日志、tdl 会话与媒体不会被覆盖。脚本不会创建 tdl 登录会话或挂载磁盘。
+
+**默认只安装或更新服务配置，不启动或重启服务。**
+
+### 3. 确认配置并启动
+
+检查 `~/.config/tdl-bot/settings.env` 中的媒体目录、挂载与代理后：
 
 ```bash
-install -Dm 644 ~/apps/tdl-bot/tdl-bot.service ~/.config/systemd/user/tdl-bot.service
-test -e ~/.config/tdl-bot/settings.env || install -m 600 ~/apps/tdl-bot/settings.env.example ~/.config/tdl-bot/settings.env
-systemctl --user daemon-reload
-systemctl --user enable --now tdl-bot
+systemctl --user enable --now tdl-bot.service
 sudo loginctl enable-linger "$USER"
-systemctl --user status tdl-bot --no-pager
+systemctl --user status tdl-bot.service --no-pager
 ```
 
-> 如果 `TDL_PROXY` 配置在 `~/.bashrc`，它对 systemd 服务不生效。新版已在 `settings.env` 单独配置 HTTP/SOCKS 代理。
+也可以在配置确认后使用 `bash scripts/install.sh --enable-service` 显式启用并启动服务。
 
-## 查看日志 / 管理服务
+随后在 Telegram 发送 `/start` 和 `/status` 验证。用户服务启用后配合 linger 可在退出登录后继续运行及开机启动：
 
 ```bash
-systemctl --user status tdl-bot --no-pager
-journalctl --user -u tdl-bot -f
-tail -n 60 ~/.local/state/tdl-bot/downloads.log
-systemctl --user restart tdl-bot
-systemctl --user stop tdl-bot
+loginctl show-user "$USER" -p Linger
 ```
 
-未配置 `TDL_BOT_MEDIA_DIR` 时，默认下载目录为运行用户的 `~/Downloads/telegram`。发送 `/status` 可检查队列和磁盘状态。
+## 配置说明
 
-## 移动硬盘挂载成功后
+⚙️ 服务读取 `~/.config/tdl-bot/settings.env`。路径请填写绝对路径，不依赖 shell 展开；配置在 .bashrc 中的代理不会自动传给 systemd 用户服务。
 
-先确认真实挂载成功：
+| 配置名 | 默认值 | 用途 |
+| --- | --- | --- |
+| TDL_BOT_MEDIA_DIR | 当前用户的 ~/Downloads/telegram | 媒体目录 |
+| TDL_BOT_REQUIRED_MOUNT | 空（不检查） | 要求真实挂载的磁盘路径 |
+| TDL_BOT_API_PROXY | http://127.0.0.1:2080 | Telegram Bot API 的 HTTP 代理 |
+| TDL_PROXY | socks5://127.0.0.1:2080 | tdl 下载代理 |
+| TDL_BOT_TDL_BIN | /usr/local/bin/tdl | tdl 可执行文件 |
+
+凭据分别保存于 `~/.config/tdl-bot/token` 和 `~/.config/tdl-bot/allowed_user_id`，建议权限 600，禁止提交 GitHub。
+
+### 💾 移动硬盘模式
+
+先确认挂载：
 
 ```bash
 findmnt -M /mnt/media
 ```
 
-通过合适的 NTFS3 `uid`、`gid`、`umask` 挂载选项确保普通用户可写；不要对**未挂载时**的 `/mnt/media` 目录执行 `chown` 给 Bot 用户。挂载点底层应由 root 拥有且用户不可写（如 0755），避免硬盘意外拔出后的竞态写入。
-
-修改 `~/.config/tdl-bot/settings.env` 的两行：
+在 settings.env 中配置：
 
 ```ini
 TDL_BOT_MEDIA_DIR=/mnt/media/telegram
 TDL_BOT_REQUIRED_MOUNT=/mnt/media
 ```
 
-然后：
+通过合适的文件系统挂载选项确保普通用户拥有读写权限，例如 NTFS3 的 uid、gid、umask。未挂载时的底层挂载点应由 root 拥有且普通用户不可写（如 0755），不要在未挂载时 chown 给 Bot 用户，避免意外写入系统盘。
+
+确认无正在进行的任务后使配置生效：
 
 ```bash
-systemctl --user restart tdl-bot
+systemctl --user restart tdl-bot.service
 ```
 
-此后磁盘未挂载时，Bot 仍可接收并排队链接，但不会往 `/mnt/media/telegram` 写文件；挂载回来后自动开始处理待办任务。原先保存在系统盘的媒体可另行迁移。
+磁盘未挂载时仍可接收链接并排队，但不会建立媒体目录或进行媒体读写；挂载恢复后继续处理任务。新下载启动前要求至少 2 GiB 可用空间，空间不足不影响具备相应权限的浏览、改名及已下载文件归档。原系统盘中的媒体可另行迁移。
 
-## 说明及边界
+## 日常维护
 
-- 一个时刻只运行一个 `tdl` 下载任务；队列容量 20（等待＋运行）。
-- 下载成功要求 tdl 正常退出、验证产物并完成无覆盖归档；不额外校验媒体内容哈希。
-- 被重启打断的下载任务会重新尝试，不能保证精确到字节的断点续传。
-- 如 Throne 没有运行，Bot API 会连接失败并持续重试；下载任务可能失败，检查日志并重新提交链接。
-- 队列数据库存于 Debian 系统盘，而媒体文件存于你设置的目标盘。
-- 系统重装、Python 和 tdl 重大版本升级前先备份配置与任务数据库。
+### 🔧 服务与日志
 
-## 安全注意事项
+| 操作 | 命令 |
+| --- | --- |
+| 查看状态 | `systemctl --user status tdl-bot --no-pager` |
+| 实时服务日志 | `journalctl --user -u tdl-bot -f` |
+| 最近 60 行下载日志 | `tail -n 60 ~/.local/state/tdl-bot/downloads.log` |
+| 启动服务 | `systemctl --user start tdl-bot` |
+| 重启服务 | `systemctl --user restart tdl-bot` |
+| 停止服务 | `systemctl --user stop tdl-bot` |
 
-- **本仓库不包含真实 Token、个人 User ID、Telegram 账号会话或媒体文件。** 仓库当前是公开的，提交前应检查 `git status` 和 `git diff --cached`。
-- `.gitignore` 是防误提交保护，不是凭据加密措施；若 Token 意外公开，应立刻去 BotFather 重新生成。
-- `TDL_BOT_REQUIRED_MOUNT` 留空时不启用挂载检查；迁移到移动硬盘后必须设置该值。
-- 首次运行前保证 Throne 已启动并监听配置的代理端口。
+### ⬆️ 升级
 
-## 一键安装、升级与卸载
-
-本项目和 [tg-auto](https://github.com/Jankinsu/tg-auto) 采用一致的目录规范：GitHub 管理代码，Debian 本地 `~/.config/tdl-bot/` 管理凭据与配置，`~/.local/state/tdl-bot/` 管理 SQLite 队列和下载日志，用户级 systemd 管理常驻服务。
-
-### 一键安装（保留已有数据）
-
-先以运行 `tdl login` 的**同一个普通 Linux 用户**登录 Debian（不要用 root / `sudo bash`）。确认 `tdl` 已安装且登录成功，Throne 代理正常运行。已有仓库用 `git pull` 更新；新机器先按前文克隆至 `~/apps/tdl-bot`。
+升级前先检查 /status，尽量处理完待下载及待归档任务，确认工作区干净。跨版本升级前备份数据库与配置，并参考[Debian 升级与验收指南](docs/user-guide.md#debian-升级与验收)中的 SQLite Backup API 命令与回滚约束。
 
 ```bash
 cd ~/apps/tdl-bot
-git pull
+git status --short
+systemctl --user stop tdl-bot.service
+# 在此按升级指南备份数据库及配置，确认成功后继续
+git switch main
+git pull --ff-only origin main
 bash scripts/install.sh
-```
-
-脚本检查 Python、tdl 可执行路径，建立本地配置/状态目录（700），仅在缺少配置时复制 `settings.env.example`，仅在缺少凭据时交互输入 BotFather Token 和允许访问的个人 Telegram User ID，设置文件 600 权限，检查 Python 模块语法，并安装 `~/.config/systemd/user/tdl-bot.service`。
-
-**重要**：默认只安装/更新 unit，**不启动或重启服务**，避免中断正在下载的任务。现有 `settings.env`、Token、User ID、`jobs.sqlite3`、offset、下载日志、tdl 登录状态及媒体文件均不覆盖。原 unit 与仓库模板不同时备份为 `tdl-bot.service.backup.*`。安装脚本不创建新的 tdl 会话，不自动挂载硬盘。
-
-首次确认 `settings.env` 的媒体目录/挂载路径/代理后，手动启动：
-
-```bash
-systemctl --user enable --now tdl-bot.service
+systemctl --user start tdl-bot.service
 systemctl --user status tdl-bot.service --no-pager
 ```
 
-也可以明确选择安装后启动：
+对已运行服务，也可在准备工作完成后通过 `bash scripts/install.sh --restart` 显式更新并重启。代码更新本身不等于服务重启。重启可能中断尚未下载完成的任务。
 
-```bash
-bash scripts/install.sh --enable-service
-```
+回滚前保留新版数据库及 .staging，核对新旧任务、offset 和归档结果；不能直接将带有未解决 v2 归档的任务交给旧 worker，也不要自动回退真实媒体文件名。
 
-如果升级代码后需要重启**已经在运行**的服务：
+### 🧹 卸载
 
-```bash
-bash scripts/install.sh --restart
-```
-
-重启可能中断当前下载；下载队列会持久化，已进入归档的任务按清单恢复；仍在下载的任务可能重新执行。**代码更新本身不等于服务自动重启**。
-
-`loginctl show-user "$USER" -p Linger` 检查用户级服务是否能在退出登录后继续运行。如果需要且显示 `Linger=no`，执行 `sudo loginctl enable-linger "$USER"`。这项设置属于 Linux 用户，卸载项目不会关闭它。
-
-### 一键卸载（默认保留所有数据）
+普通卸载（保留数据）：
 
 ```bash
 cd ~/apps/tdl-bot
 bash scripts/uninstall.sh
 ```
 
-默认停止并禁用 `tdl-bot.service`，移除用户级 unit 并重新加载 systemd。**保留**仓库代码、本机 `token`/`allowed_user_id`/`settings.env`、SQLite 队列与日志、tdl 登录会话、媒体文件和此前 unit 备份，方便之后重新安装。
+停止并禁用服务、移除 unit 并重新加载 systemd，保留源码、配置、凭据、数据库、日志、unit 备份、tdl 登录及媒体文件。
 
-### 彻底卸载（需显式确认）
+彻底卸载（需要显式确认）：
 
 ```bash
 cd ~/apps/tdl-bot
 bash scripts/uninstall.sh --purge
 ```
 
-会要求输入 `DELETE tdl-bot`，确认后删除以下**仅属于 tdl-bot** 的目录和文件：
+输入 DELETE tdl-bot 后删除本项目源码目录、本地配置目录、状态目录、unit 及其备份。非交互环境必须显式传入 --purge --yes。
 
-```text
-~/apps/tdl-bot/                           # 仓库源码
-~/.config/tdl-bot/                        # Bot Token、白名单 ID、settings.env
-~/.local/state/tdl-bot/                   # jobs.sqlite3、offset、downloads.log
-~/.config/systemd/user/tdl-bot.service   # 服务 unit
-~/.config/systemd/user/tdl-bot.service.backup.*  # 安装脚本生成的 unit 备份
-```
+> ⚠️ 彻底卸载会永久删除待处理队列、任务历史及本地凭据，请先备份并处理未完成归档。不会删除 tdl 可执行文件及登录会话、媒体文件及磁盘上的临时下载、其他服务、系统软件包、GitHub 仓库、linger 设置或 systemd journal 历史。卸载不等于撤销 Bot Token；凭据泄露须通过 BotFather 轮换。
 
-**不会删除**：`tdl` 可执行文件、`tdl login` 的个人 Telegram 会话、`/mnt/media` 硬盘内容、已下载媒体、`tdl-bot` 之外的服务（包括 `tg-auto`、Throne、青龙）、Python、系统软件包、GitHub 远程仓库、linger 设置和 systemd journal 历史日志。彻底卸载会**永久清除 SQLite 中的待下载任务和任务历史**，请先处理/备份队列。自动卸载不能让已泄露的 Bot Token 失效：如要撤销或轮换 Token，请通过 BotFather 操作。
+## 测试验证
 
-无交互终端的彻底卸载只能显式执行 `bash scripts/uninstall.sh --purge --yes`，请谨慎使用。
-
-### 手动核查与更新
+🧪 使用 Python 标准库 unittest、unittest.mock、tempfile，不需要额外安装测试框架。
 
 ```bash
 cd ~/apps/tdl-bot
-git pull
-bash scripts/install.sh
-systemctl --user status tdl-bot.service --no-pager
-journalctl --user -u tdl-bot.service -n 50 --no-pager
+python3 -m unittest discover -s tests -v
 ```
 
-不要把 `~/.config/tdl-bot/` 或 `~/.local/state/tdl-bot/` 复制回 GitHub 仓库。公开仓库只能提交程序、非敏感模板和文档；`.gitignore` 不能消除已经进入 Git 历史的秘密。泄露的 Token 必须立即轮换。
+据[升级记录](docs/upgrade-v2.md)，v2 的 26 项自动化测试已通过，用户也在 Debian 上完成日常功能及 /archive 验收。测试记录不等同于所有磁盘、tdl 版本和异常场景均已验证。
+
+实际部署后可按[验收指南](docs/user-guide.md)验证：旧用法、命名、已有视频管理、冲突与继续归档、重启及挂载保护。冲突测试使用专用测试文件，不操作重要媒体；不要直接拔正在使用的硬盘。
+
+## 安全与边界
+
+🛡️ 可靠性优先于自动化便利：
+
+- 白名单和私聊鉴权覆盖消息与回调；不直接拼接 Shell 命令。
+- 不覆盖已有文件，不提供永久删除。禁止越界路径、符号链接和非法名称。
+- 文件身份由 inode、大小、修改时间等核对，不等同于内容哈希；不建议在 Bot 执行文件操作时让其他程序并发修改同一文件。
+- 单 worker 执行下载/归档；待处理任务上限为 20（queued + running，含 blocked）。相同进行中链接去重。
+- 不指定名称时，仅在同一链接的新版历史产物均可核对时复用；不以旧文件同名判定重复。指定名称时不走历史复用路径。
+- 下载阶段中断可能重新下载；不保证字节级断点续传。失败尝试的残留文件不会自动删除。
+- 仅验证归档产物及文件属性，不保证媒体编码正确或内容完整性；不提供格式转换。
+- 只管理第一层支持的视频文件；无递归索引、在线视频播放、实时下载百分比或下载取消功能。
+- 本地代理异常可能导致 Bot API 重试或下载失败，先检查服务与下载日志。
+- TDL_BOT_REQUIRED_MOUNT 留空时不启用挂载保护；使用移动硬盘务必设置。
+- 公共仓库不得包含真实 Token、个人 ID、tdl 会话、配置或数据库。提交前检查 git status 与 git diff --cached；.gitignore 不能清除已经进入 Git 历史的秘密。
+
+## 项目文档
+
+📚 按需深入阅读，避免在首页重复完整实现细节。
+
+| 文档 | 内容 |
+| --- | --- |
+| [使用及验收指南](docs/user-guide.md) | 命令、日常操作、Debian 升级、实机验收和回滚 |
+| [系统架构说明](docs/architecture.md) | 模块职责、状态及恢复机制 |
+| [v2 升级实施计划](docs/upgrade-v2.md) | 需求、架构演进与原始实施规划 |
+| [systemd 服务学习与项目复盘](docs/systemd-service-guide.md) | 从 Python 脚本到 Linux 用户级常驻服务的工程实践 |
+
+---
+
+轻量化 · 模块化 · 持久化 · 安全性与可靠性
