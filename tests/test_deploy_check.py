@@ -1,5 +1,8 @@
 import importlib.util
 import sqlite3
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,9 +26,12 @@ class DeploymentTests(unittest.TestCase):
         self.env = self.config / "settings.env"
         self.env.write_text("TDL_BOT_REQUIRED_MOUNT=\n")
         self.db = self.state / "jobs.sqlite3"
-        self.addCleanup(patch.stopall)
-        patch.object(checks.Path, "home", return_value=self.home).start()
-        self.mounts = patch.object(checks, "mountpoints", return_value=[]).start()
+        home_patch = patch.object(checks.Path, "home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        mount_patch = patch.object(checks, "mountpoints", return_value=[])
+        self.mounts = mount_patch.start()
+        self.addCleanup(mount_patch.stop)
 
     def test_safe_purge(self):
         checks.purge_check()
@@ -80,6 +86,86 @@ class DeploymentTests(unittest.TestCase):
     def test_quoted_values(self):
         self.env.write_text('TDL_BOT_MEDIA_DIR="/tmp/my videos"\n')
         self.assertEqual(checks.settings(self.env)["TDL_BOT_MEDIA_DIR"], "/tmp/my videos")
+
+
+
+class UninstallShellTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.repo = self.home / "apps/tdl-bot"
+        self.state = self.home / ".local/state/tdl-bot"
+        self.config = self.home / ".config/tdl-bot"
+        self.unit = self.home / ".config/systemd/user/tdl-bot.service"
+        self.bin = self.home / "bin"
+        self.media = self.home / "Downloads/telegram"
+        for p in (self.repo / "scripts", self.state, self.config, self.unit.parent,
+                  self.bin, self.media):
+            p.mkdir(parents=True, exist_ok=True)
+        source = Path(__file__).resolve().parents[1] / "scripts"
+        for name in ("uninstall.sh", "deploy_check.py"):
+            shutil.copyfile(source / name, self.repo / "scripts" / name)
+        (self.config / "settings.env").write_text("TDL_BOT_REQUIRED_MOUNT=\n")
+        self.unit.write_text("[Service]\n")
+        (self.media / "keep.mp4").write_bytes(b"keep")
+        self.log = self.home / "calls"
+        self.stub("id", "#!/bin/sh\necho 1000\n")
+        self.stub("systemctl", """#!/bin/sh
+echo "$*" >> "$MOCK_LOG"
+case "$2" in
+ show-environment|disable|daemon-reload|reset-failed) exit 0 ;;
+ stop) exit "\${FAIL_STOP:-0}" ;;
+ show)
+   case "$4" in
+     --property=LoadState) echo loaded ;;
+     --property=ActiveState) echo inactive ;;
+     --property=MainPID|--property=ControlPID) echo 0 ;;
+     --property=ControlGroup) echo ;;
+     *) exit 1 ;;
+   esac ;;
+ *) exit 1 ;;
+esac
+""".replace("\\$", "$"))
+
+    def stub(self, name, body):
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(0o700)
+
+    def run_script(self, *args, fail_stop=False):
+        env = dict(os.environ, HOME=str(self.home),
+                   PATH=str(self.bin) + ":" + os.environ["PATH"],
+                   MOCK_LOG=str(self.log), FAIL_STOP="1" if fail_stop else "0")
+        return subprocess.run(["bash", str(self.repo / "scripts/uninstall.sh"), *args],
+                              env=env, capture_output=True, text=True)
+
+    def test_dry_run_does_not_stop_or_remove(self):
+        result = self.run_script("--purge", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.unit.exists())
+        self.assertNotIn(" stop ", self.log.read_text())
+
+    def test_stop_failure_preserves_all_data(self):
+        result = self.run_script("--purge", "--yes", fail_stop=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.unit.exists())
+        self.assertTrue(self.repo.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_normal_uninstall(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.unit.exists())
+        self.assertTrue(self.repo.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_purge_preserves_media(self):
+        result = self.run_script("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.repo.exists())
+        self.assertFalse(self.state.exists())
+        self.assertTrue((self.media / "keep.mp4").exists())
 
 
 if __name__ == "__main__":
