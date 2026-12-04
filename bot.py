@@ -1,129 +1,26 @@
 #!/usr/bin/env python3
-"""Personal Telegram-to-tdl download bot (Python stdlib only).
-
-Run under the same Linux user that successfully ran `tdl login`.
-Configuration: ~/.config/tdl-bot/{token,allowed_user_id,settings.env}
-Persistent queue: ~/.local/state/tdl-bot/jobs.sqlite3
-"""
-
-import json
+"""Telegram entry point and interaction routing; no services are started on import."""
 import os
 import re
+import secrets
 import signal
-import shutil
-import sqlite3
-import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlsplit
 
-os.umask(0o077)
-HOME = Path.home()
-CONFIG_DIR = HOME / ".config/tdl-bot"
-STATE_DIR = HOME / ".local/state/tdl-bot"
-STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-DB_PATH = STATE_DIR / "jobs.sqlite3"
-LOG_PATH = STATE_DIR / "downloads.log"
-OLD_OFFSET_PATH = STATE_DIR / "offset"
+from config import load_config
+from database import Database
+from downloader import Downloader
+from media import Media, MediaError, VIDEO_SUFFIXES, named_file, validate_name
+from storage import MIN_FREE_BYTES, Storage, StorageError
+from telegram_api import Telegram
 
-TOKEN = (CONFIG_DIR / "token").read_text(encoding="utf-8").strip()
-OWNER_ID = int((CONFIG_DIR / "allowed_user_id").read_text(encoding="utf-8").strip())
-BOT_API = f"https://api.telegram.org/bot{TOKEN}/"
-API_PROXY = os.getenv("TDL_BOT_API_PROXY", "http://127.0.0.1:2080")
-TDL_PROXY = os.getenv("TDL_PROXY", "socks5://127.0.0.1:2080")
-TDL_BIN = os.getenv("TDL_BOT_TDL_BIN", "/usr/local/bin/tdl")
-MEDIA_DIR = Path(os.getenv("TDL_BOT_MEDIA_DIR", str(HOME / "Downloads/telegram"))).expanduser()
-MOUNT_SETTING = os.getenv("TDL_BOT_REQUIRED_MOUNT", "").strip()
-REQUIRED_MOUNT = Path(MOUNT_SETTING).expanduser() if MOUNT_SETTING else None
-MAX_PENDING = 20
-MIN_FREE_BYTES = 2 * 1024**3  # Leave at least 2 GiB free at task start.
-STOP = threading.Event()
 LINK_RE = re.compile(r"https://(?:www\.)?t\.me/[^\s<>\"']+", re.IGNORECASE)
-
-if not MEDIA_DIR.is_absolute():
-    raise SystemExit("TDL_BOT_MEDIA_DIR must be an absolute path")
-if REQUIRED_MOUNT is not None:
-    if not REQUIRED_MOUNT.is_absolute() or str(REQUIRED_MOUNT) == "/":
-        raise SystemExit("TDL_BOT_REQUIRED_MOUNT must be an absolute non-root directory")
-    if not MEDIA_DIR.resolve().is_relative_to(REQUIRED_MOUNT.resolve()):
-        raise SystemExit("Download directory must be inside TDL_BOT_REQUIRED_MOUNT")
-
-OPENER = build_opener(ProxyHandler({"https": API_PROXY}))
-
-
-def now():
-    return int(time.time())
-
-
-@contextmanager
-def db():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def init_db():
-    with db() as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("""CREATE TABLE IF NOT EXISTS state (
-            key TEXT PRIMARY KEY, value TEXT NOT NULL
-        )""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            update_id INTEGER NOT NULL UNIQUE,
-            url TEXT NOT NULL,
-            chat_id INTEGER NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('queued','running','done','failed')),
-            created_at INTEGER NOT NULL,
-            started_at INTEGER,
-            finished_at INTEGER,
-            error TEXT
-        )""")
-        conn.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
-        if conn.execute("SELECT 1 FROM state WHERE key='offset'").fetchone() is None:
-            # Preserve the offset from the previously running MVP so old updates aren't replayed.
-            offset = 0
-            try:
-                offset = int(OLD_OFFSET_PATH.read_text().strip())
-            except (OSError, ValueError):
-                pass
-            conn.execute("INSERT INTO state(key, value) VALUES('offset', ?)", (str(offset),))
-        # A job interrupted by reboot/service restart can be attempted again.
-        count = conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'").rowcount
-        if count:
-            print(f"Recovered {count} interrupted job(s)", flush=True)
-
-
-def offset_value():
-    with db() as conn:
-        return int(conn.execute("SELECT value FROM state WHERE key='offset'").fetchone()[0])
-
-
-def api(method, **params):
-    req = Request(BOT_API + method, data=urlencode(params).encode("utf-8"))
-    with OPENER.open(req, timeout=40) as response:
-        payload = json.load(response)
-    if not payload.get("ok"):
-        raise RuntimeError(f"Bot API {method} returned ok=false")
-    return payload["result"]
-
-
-def notify(chat_id, text):
-    try:
-        api("sendMessage", chat_id=chat_id, text=text)
-    except Exception as exc:
-        # The underlying exception/URL could contain the secret Bot Token.
-        print(f"Notification error: {type(exc).__name__}", flush=True)
+PAGE_SIZE = 8
+TTL = 300
+MAX_TOKENS = 512
 
 
 def extract_link(text):
@@ -133,162 +30,357 @@ def extract_link(text):
     candidate = match.group().rstrip(".,;)]}，。；）")
     if len(candidate) > 500:
         return None
-    parsed = urlsplit(candidate)
-    if (parsed.scheme != "https" or parsed.hostname not in ("t.me", "www.t.me")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.port is not None):
+    try:
+        parsed = urlsplit(candidate)
+        if (parsed.scheme != "https" or parsed.hostname not in ("t.me", "www.t.me")
+                or parsed.username is not None or parsed.password is not None or parsed.port is not None):
+            return None
+    except ValueError:
         return None
-    # Public-channel or private-channel message URLs, optionally with a topic ID.
     if not re.fullmatch(r"/(?:c/\d+|[A-Za-z0-9_]{5,32})/\d+(?:/\d+){0,2}/?", parsed.path):
         return None
     return candidate
 
 
-def job_summary(conn):
-    summary = {row["status"]: row["n"] for row in conn.execute(
-        "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")}
-    running = conn.execute("SELECT id FROM jobs WHERE status='running' ORDER BY id LIMIT 1").fetchone()
-    return summary, running["id"] if running else None
+def parse_download(text):
+    lines = text.splitlines()
+    if len(lines) == 2:
+        first, name = map(str.strip, lines)
+        url = extract_link(first)
+        if url == first and not extract_link(name):
+            return url, validate_name(name)
+    return extract_link(text), None
 
 
-def storage_status():
-    """Never create the destination under an unmounted disk."""
-    if REQUIRED_MOUNT is not None and not REQUIRED_MOUNT.is_mount():
-        return False, f"移动硬盘未挂载：{REQUIRED_MOUNT}"
-    try:
-        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-        if not os.access(MEDIA_DIR, os.W_OK):
-            return False, f"下载目录没有写入权限：{MEDIA_DIR}"
-        space = shutil.disk_usage(MEDIA_DIR)
-        if space.free < MIN_FREE_BYTES:
-            return False, "可用磁盘空间不足 2 GiB"
-    except OSError as exc:
-        return False, f"下载目录不可用（{type(exc).__name__}）"
-    return True, "已就绪"
+def compact(text, limit):
+    clean = "".join(c if c.isprintable() else "�" for c in text)
+    return clean if len(clean) <= limit else clean[:limit - 1] + "…"
 
 
-def process_update(update):
-    """Atomically record both the Telegram offset and any newly queued job."""
-    update_id = int(update["update_id"])
-    msg = update.get("message") or {}
-    sender = msg.get("from") or {}
-    chat = msg.get("chat") or {}
-    allowed = (sender.get("id") == OWNER_ID and chat.get("type") == "private"
-               and chat.get("id") == OWNER_ID)
-    result = None
-    with db() as conn:
-        old_offset = int(conn.execute("SELECT value FROM state WHERE key='offset'").fetchone()[0])
-        if update_id < old_offset:
-            return
-        if allowed:
-            text = (msg.get("text") or "").strip()
-            if text in ("/start", "/help"):
-                result = "👋 下载助手在线。发送 Telegram 消息链接即可排队。\n/status 查看任务。"
-            elif text == "/status":
-                counts, running_id = job_summary(conn)
-                is_ready, reason = storage_status()
-                result = (f"📋 正在下载：{('#' + str(running_id)) if running_id else '无'}\n"
-                          f"等待：{counts.get('queued', 0)}，完成：{counts.get('done', 0)}，失败：{counts.get('failed', 0)}\n"
-                          f"💾 存储：{'正常' if is_ready else reason}\n目录：{MEDIA_DIR}")
-            else:
-                link = extract_link(text)
-                if not link:
-                    result = "请发送 Telegram 消息链接，例如 https://t.me/telegram/193"
-                else:
-                    existing = conn.execute(
-                        "SELECT id FROM jobs WHERE url=? AND status IN ('queued','running') LIMIT 1",
-                        (link,)).fetchone()
-                    count = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
-                    if existing:
-                        result = f"📌 相同链接已在队列中（任务 #{existing['id']}）"
-                    elif count >= MAX_PENDING:
-                        result = "⚠️ 当前等待和下载任务已达到上限 20 个，请稍后再试。"
-                    else:
-                        cursor = conn.execute(
-                            "INSERT INTO jobs(update_id,url,chat_id,status,created_at) VALUES(?,?,?,'queued',?)",
-                            (update_id, link, OWNER_ID, now()))
-                        result = f"📥 已加入下载队列：任务 #{cursor.lastrowid}"
-        conn.execute("UPDATE state SET value=? WHERE key='offset'", (str(update_id + 1),))
-    if allowed and result:
-        notify(OWNER_ID, result)
+def format_size(total):
+    size = float(total)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
 
 
-def worker():
-    storage_notified = False
-    while not STOP.is_set():
-        with db() as conn:
-            row = conn.execute("SELECT id,url,chat_id FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
-        if not row:
-            storage_notified = False
-            STOP.wait(2)
-            continue
-        ok, reason = storage_status()
-        if not ok:
-            if not storage_notified:
-                print(f"Storage waiting: {reason}", flush=True)
-                notify(OWNER_ID, f"⏸ 下载暂停，队列已保存。{reason}\n挂载恢复后自动继续。")
-                storage_notified = True
-            STOP.wait(30)
-            continue
-        storage_notified = False
-        job_id, link, chat_id = row["id"], row["url"], row["chat_id"]
-        with db() as conn:
-            claim = conn.execute("UPDATE jobs SET status='running', started_at=? WHERE id=? AND status='queued'",
-                                 (now(), job_id)).rowcount
-        if not claim:
-            continue
-        notify(chat_id, f"⬇️ 开始下载任务 #{job_id}")
-        returncode = None
-        error = None
+class Tokens:
+    def __init__(self):
+        self.entries = {}
+        self.lock = threading.Lock()
+
+    def make(self, action, *args):
+        with self.lock:
+            now = time.monotonic()
+            self.entries = {k: v for k, v in self.entries.items() if v[0] > now}
+            if len(self.entries) >= MAX_TOKENS:
+                self.entries.pop(next(iter(self.entries)))
+            token = secrets.token_urlsafe(9)
+            self.entries[token] = now + TTL, action, args
+            return token
+
+    def take(self, token):
+        with self.lock:
+            val = self.entries.get(token)
+            if val is None or val[0] <= time.monotonic():
+                return None
+            if val[1] in {"apply", "cancel"}:
+                del self.entries[token]
+            return val[1:]
+
+
+HELP = """发送 Telegram 消息链接下载。若要命名，第一行只放链接、第二行放名称。
+/files 浏览视频 · /search 关键词 搜索 · /rename 选择要改名的视频
+/status 下载状态 · /storage 磁盘与媒体统计
+/archive 任务编号 新名称 继续归档冲突任务（不重下）
+/cancel 取消当前交互 · /start 主菜单 · /help 帮助
+当前只浏览媒体目录第一层；不会覆盖已有文件或永久删除文件。"""
+
+
+class Bot:
+    def __init__(self, config, db, telegram, storage, media, clock=time.monotonic):
+        self.config, self.db, self.telegram = config, db, telegram
+        self.storage, self.media = storage, media
+        self.tokens, self.clock = Tokens(), clock
+        self.session = None
+        self.downloader = Downloader(config, db, storage, media, self.download_event)
+
+    def button(self, label, action, *args):
+        return label, self.tokens.make(action, *args)
+
+    def send(self, text, rows=None):
+        return self.telegram.send_message(self.config.owner_id, text, rows)
+
+    def show(self, text, rows=None, message_id=None):
+        if message_id is not None:
+            return self.telegram.edit_message(self.config.owner_id, message_id, text, rows)
+        return self.send(text, rows)
+
+    def menu(self, mid=None):
+        self.session = None
+        self.show("👋 下载助手在线。发送 Telegram 消息链接即可排队。", [
+            [self.button("📂 我的视频", "files", "", "time", 0), self.button("🔍 搜索视频", "search")],
+            [self.button("📋 下载状态", "status"), self.button("💾 存储状态", "storage")],
+            [self.button("📖 使用帮助", "help")],
+        ], mid)
+
+    def set_session(self, action, *args):
+        self.session = self.clock() + TTL, action, args
+
+    def get_session(self):
+        if self.session is not None and self.session[0] <= self.clock():
+            self.session = None
+        return self.session
+
+    def files(self, query="", sort="time", page=0, mid=None):
+        self.session = None
+        all_rows = self.media.search_media(query, sort)
+        last = max(0, (len(all_rows) - 1) // PAGE_SIZE)
+        page = min(max(page, 0), last)
+        rows = [[self.button(compact(info.name, 42), "detail", info.relative_path, info.identity, query, sort, page)]
+                for info in all_rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+        nav = []
+        if page:
+            nav.append(self.button("⬅️ 上一页", "files", query, sort, page - 1))
+        if page < last:
+            nav.append(self.button("下一页 ➡️", "files", query, sort, page + 1))
+        if nav:
+            rows.append(nav)
+        rows.append([self.button(label, "files", query, key, 0)
+                     for key, label in (("time", "时间"), ("name", "名称"), ("size", "大小"))])
+        rows.append([self.button("主菜单", "menu")])
+        desc = f"🔍 搜索：{compact(query, 120)}" if query else "📂 我的视频"
+        self.show(f"{desc}\n{len(all_rows)} 个视频 · 第 {page + 1}/{last + 1} 页", rows, mid)
+
+    def detail(self, path, expected, query="", sort="time", page=0, mid=None):
+        info = self.media.get_media_info(path, expected)
+        when = datetime.fromtimestamp(info.modified_at).strftime("%Y-%m-%d %H:%M")
+        self.show(f"📄 {compact(info.name, 240)}\n大小：{format_size(info.size_bytes)}\n"
+                  f"修改时间：{when}\n路径：{compact(info.relative_path, 240)}",
+                  [[self.button("重命名", "rename", path, expected)], [
+                      self.button("返回列表", "files", query, sort, page)]], mid)
+
+    def status(self, mid=None):
+        counts, running, blocked = self.db.summary()
         try:
-            env = os.environ.copy()
-            env["TDL_PROXY"] = TDL_PROXY
-            with LOG_PATH.open("a", encoding="utf-8") as log:
-                log.write(f"\n=== {time.strftime('%F %T')} task #{job_id} {link} ===\n")
-                log.flush()
-                result = subprocess.run(
-                    [TDL_BIN, "dl", "-u", link, "-d", str(MEDIA_DIR), "--skip-same",
-                     "--disable-progress-ps"],
-                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    env=env, check=False,
-                )
-            returncode = result.returncode
-        except Exception as exc:
-            error = type(exc).__name__
-            print(f"Download error for job #{job_id}: {error}", flush=True)
-        success = returncode == 0
-        with db() as conn:
-            conn.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?",
-                         ("done" if success else "failed", now(), None if success else (error or f"exit {returncode}"), job_id))
-        if success:
-            notify(chat_id, f"✅ 下载完成（或文件已存在）！任务 #{job_id}\n保存目录：{MEDIA_DIR}")
+            self.storage.check_media_access()
+            free = self.storage.get_storage_info().free
+            storage = "正常" if free >= MIN_FREE_BYTES else "可用磁盘空间不足 2 GiB"
+        except (OSError, StorageError) as exc:
+            storage = str(exc) if isinstance(exc, StorageError) else "存储不可用"
+        text = (f"📋 正在下载/归档：{('#' + str(running)) if running else '无'}\n"
+                f"等待：{counts.get('queued', 0)}，完成：{counts.get('done', 0)}，失败：{counts.get('failed', 0)}\n"
+                f"待处理归档：{', '.join('#' + str(n) for n in blocked) if blocked else '无'}\n"
+                f"💾 存储：{storage}\n目录：{self.storage.root}")
+        rows = [[self.button(f"继续归档 #{job_id}", "archive", job_id)] for job_id in blocked[:10]]
+        rows.append([self.button("主菜单", "menu")])
+        self.show(text, rows, mid)
+
+    def storage_info(self, mid=None):
+        usage = self.storage.get_storage_info()
+        items = self.media.list_media()
+        self.show(f"💾 磁盘总容量：{format_size(usage.total)}\n已用：{format_size(usage.used)}\n"
+                  f"可用：{format_size(usage.free)}\n"
+                  f"第一层视频：{len(items)} 个 · {format_size(sum(x.size_bytes for x in items))}",
+                  [[self.button("主菜单", "menu")]], mid)
+
+    def download_event(self, event, row, data):
+        job_id = row["id"]
+        if event in {"done", "reused"}:
+            headline = "✅ 下载完成" if event == "done" else "✅ 已有相同任务的文件，未重复下载"
+            lines = [f"• {compact(path, 160)} · {format_size(size)}" for path, size, _ in data[:8]]
+            if len(data) > 8:
+                lines.append(f"另有 {len(data) - 8} 个文件")
+            buttons = [[self.button("文件详情：" + compact(path, 36), "detail", path, fp)]
+                       for path, _, fp in data[:8]
+                       if Path(path).suffix.casefold() in VIDEO_SUFFIXES]
+            buttons.append([self.button("我的视频", "files", "", "time", 0)])
+            self.send(f"{headline}：任务 #{job_id}\n" + "\n".join(lines), buttons)
+        elif event == "start":
+            self.send(f"⬇️ 开始下载任务 #{job_id}")
+        elif event == "failed":
+            self.send(f"❌ 下载失败：任务 #{job_id}（{compact(data, 400)}）。请检查下载日志。")
+        elif event == "paused":
+            self.send(f"⏸ 下载暂停，队列已保存。{compact(data, 400)}\n存储恢复后自动继续。")
+        elif event == "conflict":
+            self.send(f"⏸ 任务 #{job_id} 待处理，原文件未覆盖：{compact(data, 400)}\n"
+                      f"重命名后继续归档，不会重新下载。也可用 /archive {job_id} 新名称。",
+                      [[self.button("继续归档", "archive", job_id)]])
+
+    def begin_rename(self, path, expected, mid=None):
+        info = self.media.get_media_info(path, expected)
+        self.set_session("rename", path, expected)
+        self.show(f"请输入「{compact(info.name, 160)}」的新名称，扩展名会保留。", [
+            [self.button("取消", "cancel", self.session[0])]], mid)
+
+    def begin_archive(self, job_id, mid=None):
+        self.set_session("archive", job_id)
+        self.show(f"请输入任务 #{job_id} 尚未归档文件的新名称。", [
+            [self.button("取消", "cancel", self.session[0])]], mid)
+
+    def apply_archive(self, job_id, name):
+        self.downloader.retry_archive(job_id, name)
+        self.session = None
+        self.send(f"📥 任务 #{job_id} 已加入归档队列，不会重新下载。")
+
+    def session_input(self, text, session):
+        _, action, params = session
+        if action == "search":
+            self.files(text)
+        elif action == "archive":
+            self.apply_archive(params[0], text)
+        elif action == "rename":
+            name = validate_name(text)
+            path, expected = params
+            info = self.media.get_media_info(path, expected)
+            target = named_file(name, info.suffix)
+            self.set_session("confirm", path, expected, name)
+            self.send(f"确认改名？\n{compact(info.name, 240)} → {compact(target, 240)}", [[
+                self.button("确认", "apply", self.session[0]),
+                self.button("取消", "cancel", self.session[0]),
+            ]])
         else:
-            notify(chat_id, f"❌ 下载失败：任务 #{job_id}（{error or ('退出码 ' + str(returncode))}）。请检查下载日志。")
+            self.send("请点确认或取消，也可以发送 /cancel。")
 
+    def callback(self, token, mid):
+        button = self.tokens.take(token)
+        if button is None:
+            self.send("按钮已过期，请发送 /start 或 /files 刷新。")
+            return
+        action, args = button
+        if action == "files":
+            self.files(*args, mid=mid)
+        elif action == "detail":
+            self.detail(*args, mid=mid)
+        elif action == "rename":
+            self.begin_rename(*args, mid=mid)
+        elif action == "archive":
+            self.begin_archive(*args, mid=mid)
+        elif action == "search":
+            self.set_session("search")
+            self.show("请输入关键词。", [[self.button("取消", "cancel", self.session[0])]], mid)
+        elif action == "menu":
+            self.menu(mid)
+        elif action == "help":
+            self.show(HELP, [[self.button("主菜单", "menu")]], mid)
+        elif action == "status":
+            self.status(mid)
+        elif action == "storage":
+            self.storage_info(mid)
+        elif action in {"cancel", "apply"}:
+            session = self.get_session()
+            if session is None or args[0] != session[0]:
+                self.send("此操作已过期，未修改文件。")
+                return
+            if action == "cancel":
+                self.session = None
+                self.show("已取消。", [[self.button("主菜单", "menu")]], mid)
+            elif session[1] == "confirm":
+                path, expected, name = session[2]
+                self.session = None
+                result = self.media.rename_media(path, name, expected)
+                self.show(f"✅ 当前文件名：{compact(result.name, 240)}",
+                          [[self.button("我的视频", "files", "", "time", 0)]], mid)
 
-def request_stop(_signum, _frame):
-    STOP.set()
+    def process_update(self, update):
+        update_id = int(update["update_id"])
+        if update_id < self.db.offset():
+            return
+        cb = update.get("callback_query")
+        msg = (cb.get("message") if cb else update.get("message")) or {}
+        sender = (cb if cb else msg).get("from") or {}
+        chat = msg.get("chat") or {}
+        owner = self.config.owner_id
+        if not (sender.get("id") == owner and chat.get("id") == owner and chat.get("type") == "private"):
+            self.db.consume(update_id)
+            return
+        try:
+            if cb:
+                self.db.consume(update_id)
+                self.telegram.answer_callback(cb["id"])
+                self.callback(cb.get("data", ""), msg.get("message_id"))
+                return
+            text = (msg.get("text") or "").strip()
+            if not text:
+                self.db.consume(update_id)
+                return
+            if not text.startswith("/"):
+                url, name = parse_download(text)
+                if url:
+                    ok, reply = self.db.consume(update_id, url=url, requested_name=name, chat_id=owner)
+                    if ok and reply:
+                        self.send(reply)
+                    return
+            self.db.consume(update_id)
+            if text.startswith("/"):
+                command, *rest = text.split(maxsplit=1)
+                self.command(command, rest[0] if rest else "")
+            elif (session := self.get_session()) is not None:
+                self.session_input(text, session)
+            else:
+                self.send("请发送 Telegram 消息链接，例如 https://t.me/telegram/193，或发送 /start。")
+        except (MediaError, StorageError, OSError) as exc:
+            self.db.consume(update_id)
+            detail = str(exc) if not isinstance(exc, OSError) else "磁盘操作未完成，请检查磁盘及 /files。"
+            self.send(f"⚠️ {compact(detail, 600)}")
+
+    def command(self, command, arg):
+        if command in {"/files", "/rename"}:
+            self.files()
+        elif command == "/search":
+            if arg:
+                self.files(arg)
+            else:
+                self.set_session("search")
+                self.send("请输入关键词，或用 /cancel 取消。")
+        elif command == "/archive":
+            job, *name = arg.split(maxsplit=1) or [""]
+            if not job.isascii() or not job.isdigit() or len(job) > 18:
+                raise MediaError("用法：/archive 任务编号 新名称")
+            if name:
+                self.apply_archive(int(job), name[0])
+            else:
+                self.begin_archive(int(job))
+        elif command == "/start":
+            self.menu()
+        elif command == "/status":
+            self.status()
+        elif command == "/storage":
+            self.storage_info()
+        elif command == "/cancel":
+            self.session = None
+            self.send("已取消当前交互；不会取消正在下载的任务。")
+        elif command == "/help":
+            self.send(HELP)
+        else:
+            self.send("未知命令，发送 /help 查看用法。")
 
 
 def main():
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
-    init_db()
-    if not Path(TDL_BIN).is_file():
-        raise SystemExit(f"tdl executable not found: {TDL_BIN}")
-    threading.Thread(target=worker, name="download-worker", daemon=True).start()
-    print(f"tdl-bot started; media={MEDIA_DIR}; required_mount={REQUIRED_MOUNT or '(none)'}", flush=True)
-    while not STOP.is_set():
+    os.umask(0o077)
+    config = load_config()
+    if not os.access(config.tdl_bin, os.X_OK) or not Path(config.tdl_bin).is_file():
+        raise SystemExit(f"tdl executable not found: {config.tdl_bin}")
+    config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = Database(config.db_path)
+    db.init_db(config.state_dir / "offset")
+    storage = Storage(config)
+    bot = Bot(config, db, Telegram(config.token, config.api_proxy), storage, Media(storage, db))
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    threading.Thread(target=bot.downloader.worker, args=(stop,), name="download-worker", daemon=True).start()
+    print(f"tdl-bot started; media={storage.root}; required_mount={storage.required_mount}", flush=True)
+    while not stop.is_set():
         try:
-            updates = api("getUpdates", offset=offset_value(), timeout=25,
-                          allowed_updates=json.dumps(["message"]))
-            for update in updates:
-                if STOP.is_set():
+            for update in bot.telegram.updates(db.offset()):
+                if stop.is_set():
                     break
-                process_update(update)
+                bot.process_update(update)
         except Exception as exc:
             print(f"Polling error: {type(exc).__name__}; retry in 5s", flush=True)
-            STOP.wait(5)
+            stop.wait(5)
     print("tdl-bot stopped", flush=True)
 
 

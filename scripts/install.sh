@@ -59,7 +59,7 @@ tdl_bin=$(sed -n 's/^TDL_BOT_TDL_BIN=//p' "$config/settings.env" | tail -n1 | tr
 tdl_bin=$(printf '%s' "$tdl_bin" | sed 's/^ *//;s/ *$//')
 if [[ -z "$tdl_bin" ]]; then tdl_bin=/usr/local/bin/tdl; fi
 [[ "$tdl_bin" = /* && -x "$tdl_bin" ]] || { echo "tdl not executable: $tdl_bin" >&2; exit 1; }
-python3 -m py_compile "$repo/bot.py"
+python3 -m py_compile "$repo"/{bot,config,database,downloader,media,storage,telegram_api}.py
 [[ ! -L "$unit" ]] || { echo 'Refusing symlinked service unit.' >&2; exit 1; }
 if [[ -f "$unit" ]] && ! cmp -s "$repo/tdl-bot.service" "$unit"; then
   backup=$(mktemp "$unit.backup.XXXXXXXX")
