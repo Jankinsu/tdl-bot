@@ -115,18 +115,18 @@ class UninstallShellTests(unittest.TestCase):
 echo "$*" >> "$MOCK_LOG"
 case "$2" in
  show-environment|disable|daemon-reload|reset-failed) exit 0 ;;
- stop) exit "\${FAIL_STOP:-0}" ;;
+ stop) exit "${FAIL_STOP:-0}" ;;
  show)
    case "$4" in
      --property=LoadState) echo loaded ;;
      --property=ActiveState) echo inactive ;;
      --property=MainPID|--property=ControlPID) echo 0 ;;
-     --property=ControlGroup) echo ;;
+     --property=ControlGroup|--property=DropInPaths) echo ;;
      *) exit 1 ;;
    esac ;;
  *) exit 1 ;;
 esac
-""".replace("\\$", "$"))
+""")
 
     def stub(self, name, body):
         path = self.bin / name
@@ -144,7 +144,7 @@ esac
         result = self.run_script("--purge", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.unit.exists())
-        self.assertNotIn(" stop ", self.log.read_text())
+        self.assertFalse(any(line.startswith("--user stop") for line in self.log.read_text().splitlines()))
 
     def test_stop_failure_preserves_all_data(self):
         result = self.run_script("--purge", "--yes", fail_stop=True)
