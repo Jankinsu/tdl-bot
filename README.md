@@ -338,7 +338,9 @@ bash scripts/install.sh
 
 安装脚本会检查 Python 和 tdl、创建权限为 700 的本地配置和状态目录、按需交互输入凭据、检查 Python 模块语法、安装用户级 unit 并在 unit 内容变化时备份旧文件。现有配置、Token、白名单、SQLite、日志、tdl 会话与媒体不会被覆盖。脚本不会创建 tdl 登录会话或挂载磁盘。
 
-**默认只安装或更新服务配置，不启动或重启服务。**
+**默认只安装或更新服务配置，不启动或重启服务。** 安装前检查与 unit 一致的 /usr/bin/python3（3.9+）、用户 systemd 管理器、凭据格式、配置路径及 tdl 可执行文件；磁盘未挂载只提示，不阻止安装。配置预检仅支持模板所示的单行 KEY=value（可整体加单引号或双引号），仅接受上述五个已记录的配置键，不执行 shell 展开。
+
+可选：`bash scripts/install.sh --test` 在更新 unit 前运行自动化测试，失败则停止安装。`--enable-service` 与 `--restart` 不可同时使用。
 
 ### 3. 确认配置并启动
 
@@ -432,6 +434,15 @@ systemctl --user status tdl-bot.service --no-pager
 
 ### 🧹 卸载
 
+先预览删除范围及安全检查（不停止服务、不删除文件）：
+
+```bash
+bash scripts/uninstall.sh --dry-run
+bash scripts/uninstall.sh --purge --dry-run
+```
+
+卸载必须能访问用户 systemd 管理器，并确认服务及控制组停止；失败则中止。彻底卸载还会检查配置的媒体目录、挂载路径、删除目录内的挂载点及未完成任务，停止服务后再次检查。
+
 普通卸载（保留数据）：
 
 ```bash
@@ -448,7 +459,9 @@ cd ~/apps/tdl-bot
 bash scripts/uninstall.sh --purge
 ```
 
-输入 DELETE tdl-bot 后删除本项目源码目录、本地配置目录、状态目录、unit 及其备份。非交互环境必须显式传入 --purge --yes。
+输入 DELETE tdl-bot 后删除本项目源码目录、本地配置目录、状态目录、unit 及其备份。非交互环境必须显式传入 `--purge --yes`。
+
+存在等待下载、运行、待归档或未完成文件操作时默认拒绝 purge。完成任务或备份数据库后，如确实要放弃这些记录，才使用 `bash scripts/uninstall.sh --purge --discard-pending`。此参数不会绕过路径或挂载保护。若配置无法读取、媒体路径与删除范围重叠、存在嵌套挂载、systemd 管理器媒体环境变量或自定义服务 drop-in，须先解决风险，不能强制绕过。普通卸载保留全部任务与文件操作记录。
 
 > ⚠️ 彻底卸载会永久删除待处理队列、任务历史及本地凭据，请先备份并处理未完成归档。不会删除 tdl 可执行文件及登录会话、媒体文件及磁盘上的临时下载、其他服务、系统软件包、GitHub 仓库、linger 设置或 systemd journal 历史。卸载不等于撤销 Bot Token；凭据泄露须通过 BotFather 轮换。
 
