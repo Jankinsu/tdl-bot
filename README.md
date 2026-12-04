@@ -2,7 +2,7 @@
 
 使用 Telegram Bot 接收私聊消息链接，交给已登录的 `tdl` 下载媒体，完成后回复结果。采用 Python 标准库、SQLite 和 systemd 用户服务；无需 Docker、Redis 或第三方 Python 包。
 
-> 本分支是 **v2 验收候选**，尚未发布。请先读[逐项验收指南](docs/user-guide.md#debian-逐项验收)，不要在活跃下载中切换版本。
+> 从 v1 升级前，先读[Debian 升级与验收指南](docs/user-guide.md#debian-升级与验收)，等下载结束后再停服务并备份数据库。
 
 ## 功能
 
@@ -130,7 +130,7 @@ git pull
 bash scripts/install.sh
 ```
 
-脚本检查 Python、tdl 可执行路径，建立本地配置/状态目录（700），仅在缺少配置时复制 `settings.env.example`，仅在缺少凭据时交互输入 BotFather Token 和允许访问的个人 Telegram User ID，设置文件 600 权限，检查 `bot.py` 语法，并安装 `~/.config/systemd/user/tdl-bot.service`。
+脚本检查 Python、tdl 可执行路径，建立本地配置/状态目录（700），仅在缺少配置时复制 `settings.env.example`，仅在缺少凭据时交互输入 BotFather Token 和允许访问的个人 Telegram User ID，设置文件 600 权限，检查 Python 模块语法，并安装 `~/.config/systemd/user/tdl-bot.service`。
 
 **重要**：默认只安装/更新 unit，**不启动或重启服务**，避免中断正在下载的任务。现有 `settings.env`、Token、User ID、`jobs.sqlite3`、offset、下载日志、tdl 登录状态及媒体文件均不覆盖。原 unit 与仓库模板不同时备份为 `tdl-bot.service.backup.*`。安装脚本不创建新的 tdl 会话，不自动挂载硬盘。
 
