@@ -35,6 +35,8 @@ def settings(path):
             raise ValueError(f"Unsupported quoting at line {number}")
         if "\\" in value or any(ord(c) < 32 for c in value):
             raise ValueError(f"Unsupported escape/control character at line {number}")
+        if key not in KEYS:
+            raise ValueError(f"Unsupported setting at line {number}; use documented configuration keys")
         values[key] = value
     return values
 
@@ -91,7 +93,7 @@ def preflight():
     print("Configuration preflight passed.")
 
 
-def purge_check(discard=False, allow_missing=False):
+def purge_check(discard=False):
     home = Path.home()
     config = home / ".config/tdl-bot"
     state = home / ".local/state/tdl-bot"
