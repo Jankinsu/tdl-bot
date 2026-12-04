@@ -45,7 +45,15 @@ if [[ "$purge" -eq 1 ]]; then
   check_purge
 fi
 command -v systemctl >/dev/null || { echo 'systemctl unavailable; cannot verify service.' >&2; exit 1; }
-systemctl --user show-environment >/dev/null
+manager_env=$(systemctl --user show-environment)
+if [[ "$purge" -eq 1 ]]; then
+  if printf '%s\n' "$manager_env" | grep -Eq '^(TDL_BOT_MEDIA_DIR|TDL_BOT_REQUIRED_MOUNT)='; then
+    echo "Manager-level media overrides detected; resolve them before purge." >&2; exit 1
+  fi
+  dropins=$(systemctl --user show tdl-bot.service --property=DropInPaths --value)
+  [[ -z "$dropins" ]] || { echo "Custom service drop-ins detected; review them before purge." >&2; exit 1; }
+fi
+unset manager_env
 if [[ "$dry" -eq 1 ]]; then
   echo 'Dry run: no service changes or deletions performed.'
   exit 0
@@ -86,6 +94,7 @@ systemctl --user daemon-reload
 systemctl --user reset-failed "$service" 2>/dev/null || true
 echo 'Stopped and removed tdl-bot user service.'
 if [[ "$purge" -eq 1 ]]; then
+  verify_stopped
   check_purge
   cd "$HOME"
   rm -rf --one-file-system -- "$repo" "$config" "$state"
