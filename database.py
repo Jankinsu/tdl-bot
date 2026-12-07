@@ -3,7 +3,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_PENDING = 20
 
 
@@ -37,7 +37,7 @@ class Database:
                 raise RuntimeError("Database is newer than this version of tdl-bot")
             jobs_exist = conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone()
             if existed and jobs_exist and version < SCHEMA:
-                path = self.path.with_name(f"{self.path.name}.pre-v2-{time.time_ns()}.bak")
+                path = self.path.with_name(f"{self.path.name}.pre-v{SCHEMA + 1}-{time.time_ns()}.bak")
                 with path.open("xb"):
                     pass
                 with closing(sqlite3.connect(path)) as backup:
@@ -69,6 +69,10 @@ class Database:
                 )""")
                 conn.execute("CREATE INDEX file_ops_by_job ON file_ops(job_id,applied,id)")
                 conn.execute("PRAGMA user_version=1")
+            if version < 2:
+                conn.execute("ALTER TABLE job_files ADD COLUMN deleted_at INTEGER")
+                conn.execute("ALTER TABLE file_ops ADD COLUMN operation TEXT NOT NULL DEFAULT 'move'")
+                conn.execute("PRAGMA user_version=2")
             offset = 0
             if old_offset is not None and not conn.execute("SELECT 1 FROM state WHERE key='offset'").fetchone():
                 try:
@@ -144,8 +148,10 @@ class Database:
                                   (url, job_id)).fetchone()
             if not result:
                 return []
-            return conn.execute("SELECT * FROM job_files WHERE job_id=? ORDER BY id",
+            rows = conn.execute("SELECT * FROM job_files WHERE job_id=? ORDER BY id",
                                 (result["id"],)).fetchall()
+            # Never treat a subset of a multi-file download as a complete result.
+            return [] if any(r["deleted_at"] is not None for r in rows) else rows
 
     def record_reused(self, job_id, rows):
         with self.connect() as conn:
@@ -165,6 +171,23 @@ class Database:
                 conn.execute("UPDATE jobs SET finalize_state='ready' WHERE id=?", (job_id,))
             return ids
 
+    def plan_delete(self, relative, identity, size):
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # Protect files participating in unfinished renames or archives,
+            # including already-applied members of a partially archived job.
+            if conn.execute("""SELECT 1 FROM file_ops
+                WHERE (job_id IS NULL AND (source=? OR target=?))
+                   OR (job_id IS NOT NULL AND target=? AND identity=?)
+                LIMIT 1""", (relative, relative, relative, identity)).fetchone():
+                return None
+            if conn.execute("""SELECT 1 FROM job_files f JOIN jobs j ON f.job_id=j.id
+                WHERE f.relative_path=? AND f.identity=? AND f.deleted_at IS NULL
+                AND j.status IN ('queued','running') LIMIT 1""", (relative, identity)).fetchone():
+                return None
+            return conn.execute("""INSERT INTO file_ops(job_id,source,target,identity,size_bytes,operation)
+                VALUES(NULL,?, '',?,?,'delete')""", (relative, identity, size)).lastrowid
+
     def ops(self, job_id=None, pending=True):
         with self.connect() as conn:
             return conn.execute("SELECT * FROM file_ops WHERE job_id IS ?"
@@ -173,9 +196,14 @@ class Database:
 
     def complete_op(self, op):
         with self.connect() as conn:
-            if op["job_id"] is None:
+            if op["operation"] == "delete":
+                conn.execute("""UPDATE job_files SET deleted_at=?
+                                WHERE relative_path=? AND identity=? AND deleted_at IS NULL""",
+                             (now(), op["source"], op["identity"]))
+                conn.execute("DELETE FROM file_ops WHERE id=?", (op["id"],))
+            elif op["job_id"] is None:
                 conn.execute("""UPDATE job_files SET relative_path=?
-                                WHERE relative_path=? AND identity=?""",
+                                WHERE relative_path=? AND identity=? AND deleted_at IS NULL""",
                              (op["target"], op["source"], op["identity"]))
                 conn.execute("DELETE FROM file_ops WHERE id=?", (op["id"],))
             else:
