@@ -169,7 +169,48 @@ class Media:
             return False
         return st is not None and identity(st) == expected
 
+    def _apply_delete(self, op):
+        # Confirmed intent only. Never follow symlinks or remove directories.
+        source = self._path(op["source"], write=True)
+        if source.suffix.casefold() not in VIDEO_SUFFIXES:
+            raise MediaError("删除操作仅支持视频文件。")
+        self.storage.check_mount()
+        fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                st = os.stat(source.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                # A previous unlink may have succeeded before SQLite committed.
+                st = None
+            if st is not None:
+                if not stat.S_ISREG(st.st_mode) or identity(st) != op["identity"]:
+                    # Never retry a confirmed deletion against a replacement.
+                    self.db.drop_media_op(op["id"])
+                    raise MediaError("文件已变更，取消原删除操作；请刷新列表。")
+                self.storage.check_mount()
+                os.unlink(source.name, dir_fd=fd)
+            os.fsync(fd)
+            self.db.complete_op(op)
+        finally:
+            os.close(fd)
+
+    def delete_media(self, relative, expected):
+        with self.lock:
+            if not expected:
+                raise MediaError("删除必须验证文件身份。")
+            info = self.get_media_info(relative, expected)
+            self.storage.check_media_access(write=True)
+            oid = self.db.plan_delete(relative, info.identity, info.size_bytes)
+            if oid is None:
+                raise MediaError("文件存在未完成操作或正在归档，请稍后再试。")
+            op = next(o for o in self.db.ops() if o["id"] == oid)
+            self._apply_delete(op)
+            return info
+
     def _apply(self, op):
+        if op["operation"] == "delete":
+            self._apply_delete(op)
+            return
         source = self._path(op["source"], staging=op["job_id"] is not None, write=True)
         target = self._path(op["target"], write=True)
         st = stat_regular(source)
@@ -193,6 +234,9 @@ class Media:
             if target == info.name:
                 return info
             self.storage.check_media_access(write=True)
+            if any(op["operation"] == "delete" and op["source"] in (relative, target)
+                   for op in self.db.ops()):
+                raise MediaError("文件存在未完成删除操作，请稍后再试。")
             oid = self.db.plan([(relative, target, info.identity, info.size_bytes)])[0]
             op = next(o for o in self.db.ops() if o["id"] == oid)
             try:
@@ -203,6 +247,7 @@ class Media:
             return self.get_media_info(target, info.identity)
 
     def recover_renames(self):
+        # Retain the existing entry point; recover confirmed deletes as well.
         with self.lock:
             for op in self.db.ops():
                 try:
