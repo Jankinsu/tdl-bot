@@ -92,10 +92,10 @@ class Tokens:
 
 HELP = """发送 Telegram 消息链接下载。若要命名，第一行只放链接、第二行放名称。
 /files 浏览视频 · /search 关键词 搜索 · /rename 选择要改名的视频
-/status 下载状态 · /storage 磁盘与媒体统计
+/status 下载状态 · /storage 磁盘与媒体统计 · /delete 选择视频永久删除
 /archive 任务编号 新名称 继续归档冲突任务（不重下）
 /cancel 取消当前交互 · /start 主菜单 · /help 帮助
-当前只浏览媒体目录第一层；不会覆盖已有文件或永久删除文件。"""
+当前只浏览媒体目录第一层；不会覆盖已有文件；永久删除必须二次确认。"""
 
 
 class Bot:
@@ -158,7 +158,8 @@ class Bot:
         when = datetime.fromtimestamp(info.modified_at).strftime("%Y-%m-%d %H:%M")
         self.show(f"📄 {compact(info.name, 240)}\n大小：{format_size(info.size_bytes)}\n"
                   f"修改时间：{when}\n路径：{compact(info.relative_path, 240)}",
-                  [[self.button("重命名", "rename", path, expected)], [
+                  [[self.button("重命名", "rename", path, expected),
+                    self.button("🗑️ 删除", "delete", path, expected, query, sort, page)], [
                       self.button("返回列表", "files", query, sort, page)]], mid)
 
     def status(self, mid=None):
@@ -214,6 +215,15 @@ class Bot:
         self.show(f"请输入「{compact(info.name, 160)}」的新名称，扩展名会保留。", [
             [self.button("取消", "cancel", self.session[0])]], mid)
 
+    def begin_delete(self, path, expected, query="", sort="time", page=0, mid=None):
+        info = self.media.get_media_info(path, expected)
+        self.set_session("confirm_delete", path, expected, query, sort, page)
+        self.show(f"⚠️ 确认永久删除？\n文件：{compact(info.name, 240)}\n"
+                  f"大小：{format_size(info.size_bytes)}\n删除后无法通过 Bot 恢复。", [[
+            self.button("确认删除", "apply", self.session[0]),
+            self.button("取消", "cancel", self.session[0]),
+        ]], mid)
+
     def begin_archive(self, job_id, mid=None):
         self.set_session("archive", job_id)
         self.show(f"请输入任务 #{job_id} 尚未归档文件的新名称。", [
@@ -255,6 +265,8 @@ class Bot:
             self.detail(*args, mid=mid)
         elif action == "rename":
             self.begin_rename(*args, mid=mid)
+        elif action == "delete":
+            self.begin_delete(*args, mid=mid)
         elif action == "archive":
             self.begin_archive(*args, mid=mid)
         elif action == "search":
@@ -276,6 +288,12 @@ class Bot:
             if action == "cancel":
                 self.session = None
                 self.show("已取消。", [[self.button("主菜单", "menu")]], mid)
+            elif session[1] == "confirm_delete":
+                path, expected, query, sort, page = session[2]
+                self.session = None
+                result = self.media.delete_media(path, expected)
+                self.show(f"✅ 视频已删除：{compact(result.name, 240)}",
+                          [[self.button("返回视频列表", "files", query, sort, page)]], mid)
             elif session[1] == "confirm":
                 path, expected, name = session[2]
                 self.session = None
@@ -326,7 +344,7 @@ class Bot:
             self.send(f"⚠️ {compact(detail, 600)}")
 
     def command(self, command, arg):
-        if command in {"/files", "/rename"}:
+        if command in {"/files", "/rename", "/delete"}:
             self.files()
         elif command == "/search":
             if arg:
