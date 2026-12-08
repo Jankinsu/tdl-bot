@@ -84,7 +84,7 @@ class BotTests(BotTestCase):
             self.file(f"video-{i:02}.mp4")
         self.send("/files")
         rows = self.api.send_message.call_args.args[2]
-        self.assertEqual(len(rows), 11)
+        self.assertEqual(len(rows), 12)
         self.tap(rows[8][0][1])
         self.assertIn("第 2/2 页", self.api.edit_message.call_args.args[2])
         self.send("/search VIDEO-01")
