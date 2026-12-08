@@ -126,6 +126,8 @@ class Media:
         if not ok:
             raise MediaError("路径无效或超出媒体目录。")
         path = root / rel
+        if not staging and len(parts) == 2:
+            self.directory(parts[0])
         parent = path.parent
         while parent != root:
             if parent.is_symlink() or parent.is_mount():
@@ -142,6 +144,8 @@ class Media:
         if validate_name(name) != name:
             raise MediaError("目录名称无效。")
         path = root / name
+        if path.is_symlink() or path.is_mount():
+            raise MediaError("不支持符号链接或独立挂载目录。")
         if create:
             with self.lock:
                 self.storage.check_mount()
@@ -164,7 +168,7 @@ class Media:
             result.append(path.name)
         return sorted(result, key=lambda name: (name.casefold(), name))
 
-    def list_media(self, query="", sort="time", directory=None):
+    def list_media(self, query="", sort="time", directory=""):
         root = self.storage.check_media_access()
         found = []
         folders = ([self.directory(directory)] if directory is not None
@@ -184,7 +188,7 @@ class Media:
         return sorted(found, key=lambda row: (-row.modified_at, row.name))
 
     def search_media(self, query, sort="time"):
-        return self.list_media(query, sort)
+        return self.list_media(query, sort, None)
 
     def get_media_info(self, relative, expected=None):
         path = self._path(relative)
@@ -278,7 +282,9 @@ class Media:
             if any(op["source"] in (relative, target) or op["target"] in (relative, target)
                    for op in self.db.ops()):
                 raise MediaError("文件存在未完成删除操作，请稍后再试。")
-            oid = self.db.plan([(relative, target, info.identity, info.size_bytes)])[0]
+            oid = self.db.plan_media_move(relative, target, info.identity, info.size_bytes)
+            if oid is None:
+                raise MediaError("文件存在未完成操作或正在归档，请稍后再试。")
             op = next(o for o in self.db.ops() if o["id"] == oid)
             try:
                 self._apply(op)
