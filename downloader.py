@@ -28,7 +28,8 @@ class Downloader:
         return Path(tempfile.mkdtemp(prefix="attempt-", dir=job))
 
     def _download(self, row):
-        self.media.directory(row["target_dir"])
+        if row["target_dir"]:
+            self.media.directory(row["target_dir"])
         path = self._stage_dir(row["id"])
         env = os.environ.copy()
         env["TDL_PROXY"] = self.config.tdl_proxy
