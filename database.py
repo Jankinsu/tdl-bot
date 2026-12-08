@@ -3,7 +3,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 
-SCHEMA = 2
+SCHEMA = 3
 MAX_PENDING = 20
 
 
@@ -73,6 +73,9 @@ class Database:
                 conn.execute("ALTER TABLE job_files ADD COLUMN deleted_at INTEGER")
                 conn.execute("ALTER TABLE file_ops ADD COLUMN operation TEXT NOT NULL DEFAULT 'move'")
                 conn.execute("PRAGMA user_version=2")
+            if version < 3:
+                conn.execute("ALTER TABLE jobs ADD COLUMN target_dir TEXT NOT NULL DEFAULT ''")
+                conn.execute("PRAGMA user_version=3")
             offset = 0
             if old_offset is not None and not conn.execute("SELECT 1 FROM state WHERE key='offset'").fetchone():
                 try:
@@ -83,11 +86,20 @@ class Database:
             conn.execute("""UPDATE jobs SET status='queued', started_at=NULL
                             WHERE status='running' AND finalize_state IS NULL""")
 
+    def preference(self, key, default=""):
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_preference(self, key, value):
+        with self.connect() as conn:
+            conn.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
     def offset(self):
         with self.connect() as conn:
             return int(conn.execute("SELECT value FROM state WHERE key='offset'").fetchone()[0])
 
-    def consume(self, update_id, *, url=None, requested_name=None, chat_id=None):
+    def consume(self, update_id, *, url=None, requested_name=None, chat_id=None, target_dir=""):
         """Offset + accepting the download are one transaction, even on Telegram replay."""
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -107,9 +119,9 @@ class Database:
                     reply = "⚠️ 当前待处理任务已达到上限 20 个，请稍后再试。"
                 else:
                     result = conn.execute(
-                        """INSERT INTO jobs(update_id,url,chat_id,status,created_at,requested_name)
-                           VALUES(?,?,?,'queued',?,?)""", (update_id, url, chat_id, now(), requested_name))
-                    reply = f"📥 已加入下载队列：任务 #{result.lastrowid}"
+                        """INSERT INTO jobs(update_id,url,chat_id,status,created_at,requested_name,target_dir)
+                           VALUES(?,?,?,'queued',?,?,?)""", (update_id, url, chat_id, now(), requested_name, target_dir))
+                    reply = f"📥 已加入下载队列：任务 #{result.lastrowid}" + (f"\n保存目录：{target_dir}/" if target_dir else "")
             conn.execute("UPDATE state SET value=? WHERE key='offset'", (str(update_id + 1),))
             return True, reply
 
