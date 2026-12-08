@@ -183,6 +183,27 @@ class Database:
                 conn.execute("UPDATE jobs SET finalize_state='ready' WHERE id=?", (job_id,))
             return ids
 
+    def plan_media_move(self, source, target, identity, size):
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("""SELECT 1 FROM file_ops WHERE
+                (job_id IS NULL AND (source IN (?,?) OR target IN (?,?)))
+                OR (job_id IS NOT NULL AND target=? AND identity=?) LIMIT 1""",
+                (source, target, source, target, source, identity)).fetchone():
+                return None
+            if conn.execute("""SELECT 1 FROM job_files f JOIN jobs j ON f.job_id=j.id
+                WHERE f.relative_path=? AND f.identity=? AND f.deleted_at IS NULL
+                AND j.status IN ('queued','running') LIMIT 1""", (source, identity)).fetchone():
+                return None
+            # Existing deleted provenance at the destination must not cause a UNIQUE
+            # constraint failure after the filesystem rename.
+            if conn.execute("""SELECT 1 FROM job_files a JOIN job_files b ON a.job_id=b.job_id
+                WHERE a.relative_path=? AND a.identity=? AND a.deleted_at IS NULL
+                AND b.relative_path=? LIMIT 1""", (source, identity, target)).fetchone():
+                return None
+            return conn.execute("""INSERT INTO file_ops(job_id,source,target,identity,size_bytes)
+                VALUES(NULL,?,?,?,?)""", (source, target, identity, size)).lastrowid
+
     def plan_delete(self, relative, identity, size):
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
