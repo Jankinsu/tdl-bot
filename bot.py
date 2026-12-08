@@ -54,6 +54,8 @@ def parse_download(text):
 
 def parse_download_target(text):
     # Preserve pasted prose and legacy two-line naming; exact URL + suffix is a path.
+    if not text.strip():
+        return None, None, None
     first, *rest = text.strip().split(maxsplit=1)
     url = extract_link(first)
     if url != first or not rest:
@@ -144,10 +146,11 @@ class Bot:
         ], mid)
 
     def set_session(self, action, *args):
-        self.session = self.clock() + TTL, action, args
+        self.session_deadline = self.clock() + TTL
+        self.session = secrets.token_urlsafe(12), action, args
 
     def get_session(self):
-        if self.session is not None and self.session[0] <= self.clock():
+        if self.session is not None and self.session_deadline <= self.clock():
             self.session = None
         return self.session
 
@@ -188,13 +191,11 @@ class Bot:
             rows.append(nav)
         rows.append([self.button(label, "files", query, key, 0, directory)
                      for key, label in (("time", "时间"), ("name", "名称"), ("size", "大小"))])
-        if not query and not directory and dirs:
+        if not query and not directory:
             rows.append([self.button("➕ 新建文件夹", "create_dir", "browse")])
         if not query and directory:
             rows.append([self.button("📥 设为默认下载目录", "set_default", directory)])
             rows.append([self.button("⬆️ 返回根目录", "files", "", "time", 0, "")])
-        if not query and not directory and not dirs:
-            rows.append([self.button("➕ 新建文件夹", "create_dir", "browse")])
         rows.append([self.button("主菜单", "menu")])
         desc = f"🔍 搜索：{compact(query, 120)}" if query else f"📂 media/{compact(directory, 120)}"
         self.show(f"{desc}\n{len(dirs)} 个文件夹 · {len(videos)} 个视频 · 第 {page + 1}/{last + 1} 页", rows, mid)
@@ -395,14 +396,15 @@ class Bot:
         if action == "submit_download":
             stamp, *remember = args
             url, name, directory = self.require_session(stamp, "download")
-            self.media.directory(directory)
+            if directory:
+                self.media.directory(directory)
             if update_id is None:
                 raise MediaError("缺少下载确认事件。")
             ok, reply = self.db.consume(update_id, url=url, requested_name=name,
                                         chat_id=self.config.owner_id, target_dir=directory)
             self.session = None
             if ok and reply:
-                if remember and remember[0]:
+                if remember and remember[0] and reply.startswith("📥"):
                     self.db.set_preference("download_dir", directory)
                 self.show(reply, [[self.button("主菜单", "menu")]], mid)
             return
@@ -490,7 +492,7 @@ class Bot:
                 self.session = None
                 result = self.media.rename_media(path, name, expected)
                 self.show(f"✅ 当前文件名：{compact(result.name, 240)}",
-                          [[self.button("我的视频", "files", "", "time", 0)]], mid)
+                          [[self.button("返回目录", "files", "", "time", 0, str(Path(path).parent) if Path(path).parent != Path(".") else "")]], mid)
 
     def process_update(self, update):
         update_id = int(update["update_id"])
@@ -519,8 +521,9 @@ class Bot:
                     directory = self.default_dir() if explicit_dir is None else explicit_dir
                     if explicit_dir is not None:
                         self.media.directory(directory, create=True)
-                    else:
-                        self.media.directory(directory)
+                    elif directory:
+                        # A persisted target remains fixed even while the disk is offline.
+                        validate_name(directory)
                     if explicit_dir is None and self.interactive():
                         self.db.consume(update_id)
                         self.draft(url, name, directory)
