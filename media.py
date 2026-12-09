@@ -117,35 +117,70 @@ class Media:
 
     def _path(self, relative, staging=False, write=False):
         root = self.storage.check_media_access(write=write)
-        # Media is intentionally root-only; staging paths come from persisted internal plans.
+        # Only one public subdirectory level; staging paths are internal.
         rel = Path(relative)
         parts = rel.parts
         ok = (not rel.is_absolute() and ".." not in parts and
               ((len(parts) >= 3 and parts[0] == ".staging") if staging
-               else (len(parts) == 1 and not parts[0].startswith("."))))
+               else (len(parts) in (1, 2) and all(not p.startswith(".") for p in parts) and str(rel) == relative)))
         if not ok:
             raise MediaError("路径无效或超出媒体目录。")
         path = root / rel
+        if not staging and len(parts) == 2:
+            self.directory(parts[0])
         parent = path.parent
         while parent != root:
-            if parent.is_symlink():
+            if parent.is_symlink() or parent.is_mount():
                 raise MediaError("不能操作符号链接目录。")
             parent = parent.parent
         if not path.resolve().is_relative_to(root.resolve()):
             raise MediaError("路径超出媒体目录。")
         return path
 
-    def list_media(self, query="", sort="time"):
+    def directory(self, name="", create=False):
+        root = self.storage.check_media_access(write=create, create=create)
+        if not name:
+            return root
+        if validate_name(name) != name:
+            raise MediaError("目录名称无效。")
+        path = root / name
+        if path.is_symlink() or path.is_mount():
+            raise MediaError("不支持符号链接或独立挂载目录。")
+        if create:
+            with self.lock:
+                self.storage.check_mount()
+                path.mkdir(mode=0o700, exist_ok=True)
+                sync_directories(path)
+        if path.is_symlink() or not path.is_dir() or path.is_mount():
+            raise MediaError("目录不存在或不是普通媒体子目录。")
+        if path.stat().st_dev != root.stat().st_dev:
+            raise MediaError("不支持跨文件系统目录。")
+        return path
+
+    def directories(self):
+        root = self.storage.check_media_access()
+        result = []
+        for path in root.iterdir():
+            try:
+                self.directory(path.name)
+            except (OSError, MediaError):
+                continue
+            result.append(path.name)
+        return sorted(result, key=lambda name: (name.casefold(), name))
+
+    def list_media(self, query="", sort="time", directory=""):
         root = self.storage.check_media_access()
         found = []
-        for path in root.iterdir():
+        folders = ([self.directory(directory)] if directory is not None
+                   else [root] + [self.directory(name) for name in self.directories()])
+        for path in (item for folder in folders for item in folder.iterdir()):
             if path.name.startswith(".") or path.suffix.casefold() not in VIDEO_SUFFIXES:
                 continue
-            if query.casefold() not in path.name.casefold():
+            if query.casefold() not in str(path.relative_to(root)).casefold():
                 continue
             st = stat_regular(path)
             if st is not None:
-                found.append(MediaFile(path.name, path.name, path.suffix, st.st_size, st.st_mtime, identity(st)))
+                found.append(MediaFile(str(path.relative_to(root)), path.name, path.suffix, st.st_size, st.st_mtime, identity(st)))
         if sort == "name":
             return sorted(found, key=lambda row: (row.name.casefold(), row.name))
         if sort == "size":
@@ -153,7 +188,7 @@ class Media:
         return sorted(found, key=lambda row: (-row.modified_at, row.name))
 
     def search_media(self, query, sort="time"):
-        return self.list_media(query, sort)
+        return self.list_media(query, sort, None)
 
     def get_media_info(self, relative, expected=None):
         path = self._path(relative)
@@ -228,16 +263,28 @@ class Media:
         self.db.complete_op(op)
 
     def rename_media(self, relative, new_name, expected):
+        info = self.get_media_info(relative, expected)
+        target = str(Path(relative).with_name(named_file(new_name, info.suffix)))
+        return self._move_media(relative, target, expected)
+
+    def move_media(self, relative, directory, expected):
+        self.directory(directory)
+        target = str(Path(directory) / Path(relative).name)
+        return self._move_media(relative, target, expected)
+
+    def _move_media(self, relative, target, expected):
         with self.lock:
             info = self.get_media_info(relative, expected)
-            target = named_file(new_name, info.suffix)
-            if target == info.name:
+            self._path(target, write=True)
+            if target == relative:
                 return info
             self.storage.check_media_access(write=True)
-            if any(op["operation"] == "delete" and op["source"] in (relative, target)
+            if any(op["source"] in (relative, target) or op["target"] in (relative, target)
                    for op in self.db.ops()):
                 raise MediaError("文件存在未完成删除操作，请稍后再试。")
-            oid = self.db.plan([(relative, target, info.identity, info.size_bytes)])[0]
+            oid = self.db.plan_media_move(relative, target, info.identity, info.size_bytes)
+            if oid is None:
+                raise MediaError("文件存在未完成操作或正在归档，请稍后再试。")
             op = next(o for o in self.db.ops() if o["id"] == oid)
             try:
                 self._apply(op)

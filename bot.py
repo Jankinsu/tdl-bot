@@ -52,6 +52,26 @@ def parse_download(text):
     return extract_link(text), None
 
 
+def parse_download_target(text):
+    # Preserve pasted prose and legacy two-line naming; exact URL + suffix is a path.
+    if not text.strip():
+        return None, None, None
+    first, *rest = text.strip().split(maxsplit=1)
+    url = extract_link(first)
+    if url != first or not rest:
+        link, name = parse_download(text)
+        return link, name, None
+    value = rest[0].strip()
+    if extract_link(value):
+        return url, None, None
+    if "\n" in value:
+        return url, None, None
+    if "/" not in value:
+        return url, validate_name(value), None
+    folder, name = value.split("/", 1)
+    return url, validate_name(name) if name else None, validate_name(folder)
+
+
 def compact(text, limit):
     clean = "".join(c if c.isprintable() else "�" for c in text)
     return clean if len(clean) <= limit else clean[:limit - 1] + "…"
@@ -95,7 +115,7 @@ HELP = """发送 Telegram 消息链接下载。若要命名，第一行只放链
 /status 下载状态 · /storage 磁盘与媒体统计 · /delete 选择视频永久删除
 /archive 任务编号 新名称 继续归档冲突任务（不重下）
 /cancel 取消当前交互 · /start 主菜单 · /help 帮助
-当前只浏览媒体目录第一层；不会覆盖已有文件；永久删除必须二次确认。"""
+支持 URL 名称、URL 目录/名称、URL 目录/（也可换行）。\n支持一级子目录、视频移动、全局搜索；不会覆盖已有文件。"""
 
 
 class Bot:
@@ -119,48 +139,146 @@ class Bot:
 
     def menu(self, mid=None):
         self.session = None
-        self.show("👋 下载助手在线。发送 Telegram 消息链接即可排队。", [
+        self.show(f"👋 下载助手在线。\n默认目录：media/{compact(self.default_dir(), 100)}\n模式：{'交互式' if self.interactive() else '快速下载'}", [
             [self.button("📂 我的视频", "files", "", "time", 0), self.button("🔍 搜索视频", "search")],
             [self.button("📋 下载状态", "status"), self.button("💾 存储状态", "storage")],
-            [self.button("📖 使用帮助", "help")],
+            [self.button("⚙️ 下载设置", "settings"), self.button("📖 使用帮助", "help")],
         ], mid)
 
     def set_session(self, action, *args):
-        self.session = self.clock() + TTL, action, args
+        self.session_deadline = self.clock() + TTL
+        self.session = secrets.token_urlsafe(12), action, args
 
     def get_session(self):
-        if self.session is not None and self.session[0] <= self.clock():
+        if self.session is not None and self.session_deadline <= self.clock():
             self.session = None
         return self.session
 
-    def files(self, query="", sort="time", page=0, mid=None):
+    def default_dir(self):
+        return self.db.preference("download_dir")
+
+    def interactive(self):
+        return self.db.preference("download_mode", "quick") == "interactive"
+
+    def settings(self, mid=None):
         self.session = None
-        all_rows = self.media.search_media(query, sort)
-        last = max(0, (len(all_rows) - 1) // PAGE_SIZE)
+        self.show(f"⚙️ 下载设置\n默认目录：media/{compact(self.default_dir(), 100)}\n"
+                  f"下载模式：{'交互式' if self.interactive() else '快速'}", [
+            [self.button("切换为快速下载" if self.interactive() else "切换为交互式", "toggle_mode")],
+            [self.button("📂 更改默认目录", "choose_dir", "default", 0)],
+            [self.button("主菜单", "menu")]], mid)
+
+    def files(self, query="", sort="time", page=0, directory="", mid=None):
+        self.session = None
+        videos = self.media.list_media(query, sort, None if query else directory)
+        dirs = self.media.directories() if not query and not directory else []
+        entries = [(True, d) for d in dirs] + [(False, v) for v in videos]
+        last = max(0, (len(entries) - 1) // PAGE_SIZE)
         page = min(max(page, 0), last)
-        rows = [[self.button(compact(info.name, 42), "detail", info.relative_path, info.identity, query, sort, page)]
-                for info in all_rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+        rows = []
+        for is_dir, item in entries[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+            if is_dir:
+                rows.append([self.button("📁 " + compact(item, 40), "files", "", "time", 0, item)])
+            else:
+                label = item.relative_path if query else item.name
+                rows.append([self.button(compact(label, 42), "detail", item.relative_path, item.identity, query, sort, page, directory)])
         nav = []
         if page:
-            nav.append(self.button("⬅️ 上一页", "files", query, sort, page - 1))
+            nav.append(self.button("⬅️ 上一页", "files", query, sort, page - 1, directory))
         if page < last:
-            nav.append(self.button("下一页 ➡️", "files", query, sort, page + 1))
+            nav.append(self.button("下一页 ➡️", "files", query, sort, page + 1, directory))
         if nav:
             rows.append(nav)
-        rows.append([self.button(label, "files", query, key, 0)
+        rows.append([self.button(label, "files", query, key, 0, directory)
                      for key, label in (("time", "时间"), ("name", "名称"), ("size", "大小"))])
+        if not query and not directory:
+            rows.append([self.button("➕ 新建文件夹", "create_dir", "browse")])
+        if not query and directory:
+            rows.append([self.button("📥 设为默认下载目录", "set_default", directory)])
+            rows.append([self.button("⬆️ 返回根目录", "files", "", "time", 0, "")])
         rows.append([self.button("主菜单", "menu")])
-        desc = f"🔍 搜索：{compact(query, 120)}" if query else "📂 我的视频"
-        self.show(f"{desc}\n{len(all_rows)} 个视频 · 第 {page + 1}/{last + 1} 页", rows, mid)
+        desc = f"🔍 搜索：{compact(query, 120)}" if query else f"📂 media/{compact(directory, 120)}"
+        self.show(f"{desc}\n{len(dirs)} 个文件夹 · {len(videos)} 个视频 · 第 {page + 1}/{last + 1} 页", rows, mid)
 
-    def detail(self, path, expected, query="", sort="time", page=0, mid=None):
+    def detail(self, path, expected, query="", sort="time", page=0, directory=None, mid=None):
         info = self.media.get_media_info(path, expected)
+        if directory is None:
+            directory = str(Path(path).parent) if Path(path).parent != Path(".") else ""
         when = datetime.fromtimestamp(info.modified_at).strftime("%Y-%m-%d %H:%M")
         self.show(f"📄 {compact(info.name, 240)}\n大小：{format_size(info.size_bytes)}\n"
                   f"修改时间：{when}\n路径：{compact(info.relative_path, 240)}",
                   [[self.button("重命名", "rename", path, expected),
-                    self.button("🗑️ 删除", "delete", path, expected, query, sort, page)], [
-                      self.button("返回列表", "files", query, sort, page)]], mid)
+                    self.button("🗑️ 删除", "delete", path, expected, query, sort, page, directory)],
+                   [self.button("📦 移动", "begin_move", path, expected)],
+                   [self.button("返回列表", "files", query, sort, page, directory)]], mid)
+
+    def draft(self, url, name, directory, mid=None):
+        self.set_session("download", url, name, directory)
+        self.preview(mid)
+
+    def preview(self, mid=None):
+        session = self.get_session()
+        if not session or session[1] != "download":
+            raise MediaError("下载交互已过期，请重新发送链接。")
+        stamp, _, (url, name, directory) = session
+        self.show(f"📥 新建下载任务\n文件名：{compact(name or '原始文件名', 160)}\n"
+                  f"保存目录：media/{compact(directory, 160)}", [
+            [self.button("⬇️ 开始下载", "submit_download", stamp)],
+            [self.button("📂 选择目录", "draft_choose", stamp, 0),
+             self.button("✏️ 修改文件名", "draft_rename", stamp)],
+            [self.button("取消", "cancel", stamp)]], mid)
+
+    def choose_directory(self, purpose, page=0, mid=None):
+        session = self.get_session()
+        stamp = session[0] if purpose in ("download", "move") and session else None
+        if purpose in ("download", "move") and (not session or session[1] != purpose):
+            raise MediaError("操作已过期。")
+        dirs = [""] + self.media.directories()
+        last = max(0, (len(dirs) - 1) // PAGE_SIZE)
+        page = min(max(page, 0), last)
+        rows = [[self.button("📁 " + compact(d or "media（根目录）", 40), "pick_dir", purpose, d, stamp)]
+                for d in dirs[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+        nav = []
+        if page:
+            nav.append(self.button("⬅️ 上一页", "choose_page", purpose, page - 1, stamp))
+        if page < last:
+            nav.append(self.button("下一页 ➡️", "choose_page", purpose, page + 1, stamp))
+        if nav:
+            rows.append(nav)
+        rows.append([self.button("➕ 新建文件夹", "create_dir", purpose, stamp)])
+        if purpose == "download":
+            rows.append([self.button("返回任务", "draft_preview", stamp)])
+        elif purpose == "move":
+            rows.append([self.button("取消", "cancel", stamp)])
+        else:
+            rows.append([self.button("返回设置", "settings")])
+        self.show(f"📂 选择目标目录 · 第 {page + 1}/{last + 1} 页", rows, mid)
+
+    def require_session(self, stamp, action):
+        session = self.get_session()
+        if not session or session[0] != stamp or session[1] != action:
+            raise MediaError("操作已过期，请重新开始。")
+        return session[2]
+
+    def pick_directory(self, purpose, directory, stamp, mid=None):
+        self.media.directory(directory)
+        if purpose == "default":
+            self.db.set_preference("download_dir", directory)
+            self.settings(mid)
+        elif purpose == "download":
+            url, name, _ = self.require_session(stamp, "download")
+            self.set_session("download", url, name, directory)
+            token = self.session[0]
+            self.show(f"📁 已选择：media/{compact(directory, 160)}\n文件名：{compact(name or '原始文件名', 160)}", [
+                [self.button("⬇️ 开始下载", "submit_download", token)],
+                [self.button("设为默认并下载", "submit_download", token, True)],
+                [self.button("重新选择", "draft_choose", token, 0)],
+                [self.button("返回任务", "draft_preview", token)]], mid)
+        elif purpose == "move":
+            path, expected = self.require_session(stamp, "move")
+            self.set_session("confirm_move", path, expected, directory)
+            self.show(f"确认移动？\n{compact(path, 220)}\n→ media/{compact(directory, 120)}/{compact(Path(path).name, 120)}", [
+                [self.button("确认移动", "apply", self.session[0]), self.button("取消", "cancel", self.session[0])]], mid)
 
     def status(self, mid=None):
         counts, running, blocked = self.db.summary()
@@ -180,10 +298,10 @@ class Bot:
 
     def storage_info(self, mid=None):
         usage = self.storage.get_storage_info()
-        items = self.media.list_media()
+        items = self.media.list_media(directory=None)
         self.show(f"💾 磁盘总容量：{format_size(usage.total)}\n已用：{format_size(usage.used)}\n"
                   f"可用：{format_size(usage.free)}\n"
-                  f"第一层视频：{len(items)} 个 · {format_size(sum(x.size_bytes for x in items))}",
+                  f"全部视频：{len(items)} 个 · {format_size(sum(x.size_bytes for x in items))}",
                   [[self.button("主菜单", "menu")]], mid)
 
     def download_event(self, event, row, data):
@@ -215,9 +333,9 @@ class Bot:
         self.show(f"请输入「{compact(info.name, 160)}」的新名称，扩展名会保留。", [
             [self.button("取消", "cancel", self.session[0])]], mid)
 
-    def begin_delete(self, path, expected, query="", sort="time", page=0, mid=None):
+    def begin_delete(self, path, expected, query="", sort="time", page=0, directory="", mid=None):
         info = self.media.get_media_info(path, expected)
-        self.set_session("confirm_delete", path, expected, query, sort, page)
+        self.set_session("confirm_delete", path, expected, query, sort, page, directory)
         self.show(f"⚠️ 确认永久删除？\n文件：{compact(info.name, 240)}\n"
                   f"大小：{format_size(info.size_bytes)}\n删除后无法通过 Bot 恢复。", [[
             self.button("确认删除", "apply", self.session[0]),
@@ -240,6 +358,20 @@ class Bot:
             self.files(text)
         elif action == "archive":
             self.apply_archive(params[0], text)
+        elif action == "create_dir":
+            purpose, saved = params
+            directory = validate_name(text)
+            self.media.directory(directory, create=True)
+            if purpose == "browse":
+                self.files(directory=directory)
+            elif purpose == "default":
+                self.pick_directory(purpose, directory, None)
+            else:
+                self.set_session(purpose, *saved)
+                self.pick_directory(purpose, directory, self.session[0])
+        elif action == "draft_name":
+            url, _, directory = params
+            self.draft(url, validate_name(text), directory)
         elif action == "rename":
             name = validate_name(text)
             path, expected = params
@@ -253,13 +385,69 @@ class Bot:
         else:
             self.send("请点确认或取消，也可以发送 /cancel。")
 
-    def callback(self, token, mid):
+    def callback(self, token, mid, update_id=None):
         button = self.tokens.take(token)
         if button is None:
+            if update_id is not None:
+                self.db.consume(update_id)
             self.send("按钮已过期，请发送 /start 或 /files 刷新。")
             return
         action, args = button
-        if action == "files":
+        if action == "submit_download":
+            stamp, *remember = args
+            url, name, directory = self.require_session(stamp, "download")
+            if directory:
+                self.media.directory(directory)
+            if update_id is None:
+                raise MediaError("缺少下载确认事件。")
+            ok, reply = self.db.consume(update_id, url=url, requested_name=name,
+                                        chat_id=self.config.owner_id, target_dir=directory)
+            self.session = None
+            if ok and reply:
+                if remember and remember[0] and reply.startswith("📥"):
+                    self.db.set_preference("download_dir", directory)
+                self.show(reply, [[self.button("主菜单", "menu")]], mid)
+            return
+        if update_id is not None:
+            self.db.consume(update_id)
+        if action == "settings":
+            self.settings(mid)
+        elif action == "toggle_mode":
+            self.db.set_preference("download_mode", "quick" if self.interactive() else "interactive")
+            self.settings(mid)
+        elif action == "set_default":
+            self.media.directory(args[0])
+            self.db.set_preference("download_dir", args[0])
+            self.settings(mid)
+        elif action == "choose_dir":
+            self.choose_directory(*args, mid=mid)
+        elif action == "draft_choose":
+            self.require_session(args[0], "download")
+            self.choose_directory("download", args[1], mid)
+        elif action == "draft_preview":
+            self.require_session(args[0], "download")
+            self.preview(mid)
+        elif action == "draft_rename":
+            saved = self.require_session(args[0], "download")
+            self.set_session("draft_name", *saved)
+            self.show("请输入新文件名（保留实际扩展名）。", [[self.button("取消", "cancel", self.session[0])]], mid)
+        elif action == "choose_page":
+            purpose, page, stamp = args
+            if purpose != "default":
+                self.require_session(stamp, purpose)
+            self.choose_directory(purpose, page, mid)
+        elif action == "pick_dir":
+            self.pick_directory(*args, mid=mid)
+        elif action == "create_dir":
+            purpose, *stamp = args
+            saved = self.require_session(stamp[0], purpose) if purpose in ("download", "move") else ()
+            self.set_session("create_dir", purpose, saved)
+            self.show("请输入新文件夹名称。", [[self.button("取消", "cancel", self.session[0])]], mid)
+        elif action == "begin_move":
+            self.media.get_media_info(*args)
+            self.set_session("move", *args)
+            self.choose_directory("move", 0, mid)
+        elif action == "files":
             self.files(*args, mid=mid)
         elif action == "detail":
             self.detail(*args, mid=mid)
@@ -289,17 +477,22 @@ class Bot:
                 self.session = None
                 self.show("已取消。", [[self.button("主菜单", "menu")]], mid)
             elif session[1] == "confirm_delete":
-                path, expected, query, sort, page = session[2]
+                path, expected, query, sort, page, directory = session[2]
                 self.session = None
                 result = self.media.delete_media(path, expected)
                 self.show(f"✅ 视频已删除：{compact(result.name, 240)}",
-                          [[self.button("返回视频列表", "files", query, sort, page)]], mid)
+                          [[self.button("返回视频列表", "files", query, sort, page, directory)]], mid)
+            elif session[1] == "confirm_move":
+                path, expected, directory = session[2]
+                self.session = None
+                result = self.media.move_media(path, directory, expected)
+                self.show(f"✅ 已移动：{compact(result.relative_path, 240)}", [[self.button("打开目标目录", "files", "", "time", 0, directory)]], mid)
             elif session[1] == "confirm":
                 path, expected, name = session[2]
                 self.session = None
                 result = self.media.rename_media(path, name, expected)
                 self.show(f"✅ 当前文件名：{compact(result.name, 240)}",
-                          [[self.button("我的视频", "files", "", "time", 0)]], mid)
+                          [[self.button("返回目录", "files", "", "time", 0, str(Path(path).parent) if Path(path).parent != Path(".") else "")]], mid)
 
     def process_update(self, update):
         update_id = int(update["update_id"])
@@ -315,20 +508,29 @@ class Bot:
             return
         try:
             if cb:
-                self.db.consume(update_id)
                 self.telegram.answer_callback(cb["id"])
-                self.callback(cb.get("data", ""), msg.get("message_id"))
+                self.callback(cb.get("data", ""), msg.get("message_id"), update_id)
                 return
             text = (msg.get("text") or "").strip()
             if not text:
                 self.db.consume(update_id)
                 return
             if not text.startswith("/"):
-                url, name = parse_download(text)
+                url, name, explicit_dir = parse_download_target(text)
                 if url:
-                    ok, reply = self.db.consume(update_id, url=url, requested_name=name, chat_id=owner)
-                    if ok and reply:
-                        self.send(reply)
+                    directory = self.default_dir() if explicit_dir is None else explicit_dir
+                    if explicit_dir is not None:
+                        self.media.directory(directory, create=True)
+                    elif directory:
+                        # A persisted target remains fixed even while the disk is offline.
+                        validate_name(directory)
+                    if explicit_dir is None and self.interactive():
+                        self.db.consume(update_id)
+                        self.draft(url, name, directory)
+                    else:
+                        ok, reply = self.db.consume(update_id, url=url, requested_name=name, chat_id=owner, target_dir=directory)
+                        if ok and reply:
+                            self.send(reply)
                     return
             self.db.consume(update_id)
             if text.startswith("/"):
@@ -360,6 +562,8 @@ class Bot:
                 self.apply_archive(int(job), name[0])
             else:
                 self.begin_archive(int(job))
+        elif command == "/settings":
+            self.settings()
         elif command == "/start":
             self.menu()
         elif command == "/status":

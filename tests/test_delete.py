@@ -144,7 +144,7 @@ class DeleteTests(BotTestCase):
         self.assertEqual(self.db.offset(), 42)
         self.assertEqual(self.db.ops()[0]["operation"], "move")
         with self.db.connect() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertIsNone(conn.execute("SELECT deleted_at FROM job_files").fetchone()[0])
         self.assertEqual(len(list(self.base.glob("*.bak"))), 1)
 

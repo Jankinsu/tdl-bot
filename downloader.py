@@ -28,6 +28,8 @@ class Downloader:
         return Path(tempfile.mkdtemp(prefix="attempt-", dir=job))
 
     def _download(self, row):
+        if row["target_dir"]:
+            self.media.directory(row["target_dir"])
         path = self._stage_dir(row["id"])
         env = os.environ.copy()
         env["TDL_PROXY"] = self.config.tdl_proxy
@@ -62,6 +64,7 @@ class Downloader:
         for index, (file, st) in enumerate(results, start=1):
             target = (named_file(row["requested_name"], file.suffix, index if len(results) > 1 else None)
                       if row["requested_name"] else file.name)
+            target = str(Path(row["target_dir"]) / target)
             entries.append((str(file.relative_to(self.storage.root)), target, identity(st), st.st_size))
         # Persist directory entries before recording a plan that depends on them.
         sync_directories(results[0][0], path, path.parent, path.parent.parent)
@@ -124,6 +127,7 @@ class Downloader:
                 if identity(st) != op["identity"]:
                     raise MediaError("临时文件已变更，请先核对磁盘。")
                 target = named_file(new_name, source.suffix, index if len(all_ops) > 1 else None)
+                target = str(Path(op["target"]).with_name(target))
                 if exists_nofollow(self.media._path(target, write=True)):
                     raise Conflict(f"已有同名文件：{target}")
                 targets.append((op["id"], target))
@@ -141,7 +145,8 @@ class Downloader:
             if not row["requested_name"]:
                 with self.media.lock:
                     previous = self.db.history(row["url"], row["id"])
-                    if previous and all(self.media.matches(r["relative_path"], r["identity"]) for r in previous):
+                    if previous and all(str(Path(r["relative_path"]).parent) == (row["target_dir"] or ".")
+                                        and self.media.matches(r["relative_path"], r["identity"]) for r in previous):
                         self.db.record_reused(row["id"], previous)
                     else:
                         previous = []
