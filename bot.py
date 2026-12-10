@@ -110,12 +110,58 @@ class Tokens:
             return val[1:]
 
 
-HELP = """发送 Telegram 消息链接下载。若要命名，第一行只放链接、第二行放名称。
-/files 浏览视频 · /search 关键词 搜索 · /rename 选择要改名的视频
-/status 下载状态 · /storage 磁盘与媒体统计 · /delete 选择视频永久删除
-/archive 任务编号 新名称 继续归档冲突任务（不重下）
-/cancel 取消当前交互 · /start 主菜单 · /help 帮助
-支持 URL 名称、URL 目录/名称、URL 目录/（也可换行）。\n支持一级子目录、视频移动、全局搜索；不会覆盖已有文件。"""
+HELP = """📖 tdl-bot 使用帮助
+
+━━━━━━━━━━━━━━
+📥 下载视频
+
+发送 Telegram 消息链接即可下载。
+链接与保存参数用空格或换行分隔。
+
+• URL
+  保留原始文件名
+• URL 第01集.mp4
+  指定文件名
+• URL 繁花/第01集.mp4
+  指定目录和文件名
+• URL 繁花/
+  指定目录，保留原始文件名
+
+未指定目录时使用默认下载目录。
+显式指定目录可自动创建并直接排队。
+实际扩展名以下载文件为准。
+
+━━━━━━━━━━━━━━
+📂 媒体管理
+
+/files — 浏览视频与文件夹
+/search 关键词 — 全局搜索
+/rename — 选择视频并重命名
+/delete — 选择视频并永久删除
+
+视频详情支持移动、改名和删除。
+支持一级子目录，不覆盖同名文件；
+永久删除需二次确认。
+
+━━━━━━━━━━━━━━
+⚙️ 下载与存储
+
+/settings — 下载模式与默认目录
+/status — 查看下载及归档状态
+/storage — 磁盘容量与视频统计
+
+/archive 任务编号 新名称
+解决归档冲突，保留原目录，无需重下。
+示例：/archive 128 第02集
+
+━━━━━━━━━━━━━━
+🧭 常用操作
+
+/start — 返回主菜单
+/cancel — 取消当前交互（不取消下载）
+/help — 查看本帮助
+
+URL 代表实际的 Telegram 消息链接。"""
 
 
 class Bot:
@@ -574,7 +620,7 @@ class Bot:
             self.session = None
             self.send("已取消当前交互；不会取消正在下载的任务。")
         elif command == "/help":
-            self.send(HELP)
+            self.send(HELP, [[self.button("主菜单", "menu")]])
         else:
             self.send("未知命令，发送 /help 查看用法。")
 
